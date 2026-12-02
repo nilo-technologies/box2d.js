@@ -287,10 +287,11 @@ await test( 'dynamic trees are ids: null, destroyed and foreign proxies are refu
 await test( 'limits: worlds, bodies, shapes, joints, trees and proxies', async () =>
 {
 	const b2 = await quiet();
-	assert.deepEqual( b2.host.limits(), { worlds: 16, bodies: 65536, shapes: 131072, joints: 65536, trees: 64, treeProxies: 262144 } );
+	assert.deepEqual( b2.host.limits(), { worlds: 128, bodies: 65536, shapes: 131072, joints: 65536, trees: 64, treeProxies: 262144 } );
 
 	// Worlds: the limit first, then Box2D's own 128.
 	const worlds = [];
+	b2.host.setLimits( { worlds: 16 } );
 	for ( let i = 0; i < 16; i++ ) worlds.push( b2.b2CreateWorld( b2.b2DefaultWorldDef() ) );
 	refuses( () => b2.b2CreateWorld( b2.b2DefaultWorldDef() ), /limit on worlds/ );
 	b2.host.setLimits( { worlds: 1000 } );

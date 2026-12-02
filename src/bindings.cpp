@@ -128,8 +128,8 @@ EM_JS( int, b2jsCustomFilter, ( int world0, int a1, int aGeneration, int b1, int
 	return b2jsHooks.filter( world0, a1, aGeneration, b1, bGeneration );
 } );
 EM_JS( int, b2jsPreSolve,
-	   ( int world0, int a1, int aGeneration, int b1, int bGeneration, float px, float py, float nx, float ny ), {
-		   return b2jsHooks.preSolve( world0, a1, aGeneration, b1, bGeneration, px, py, nx, ny );
+	   ( int world0, int a1, int aGeneration, int b1, int bGeneration, float px, float py, float nx, float ny, float separation ), {
+		   return b2jsHooks.preSolve( world0, a1, aGeneration, b1, bGeneration, px, py, nx, ny, separation );
 	   } );
 
 // Read by Box2D's pair test (cmake/pair_filter.h): the filter modes of the world being stepped.
@@ -282,7 +282,8 @@ struct Limits
 	int32_t trees;
 	int32_t proxies;
 };
-Limits g_limits = { 16, 65536, 131072, 65536, 64, 262144 };
+// Worlds: as many as Box2D holds.
+Limits g_limits = { B2_MAX_WORLDS, 65536, 131072, 65536, 64, 262144 };
 
 // The worlds this instance holds, so the counts are sums over them.
 std::vector<b2WorldId> g_worlds;
@@ -2185,8 +2186,9 @@ bool onCustomFilter( b2ShapeId a, b2ShapeId b, void* )
 	return b2jsCustomFilter( a.world0, a.index1, a.generation, b.index1, b.generation ) != 0;
 }
 
-// The callback gets the first contact point, in world space, and the normal from A to B. When
-// it answers false the contact is off for this step.
+// The callback gets the first contact point, in world space (midway between the two surfaces),
+// the normal from A to B and that point's separation. When it answers false the contact is off
+// for this step.
 void onPreSolve( b2ShapeId a, b2ShapeId b, b2Manifold* manifold, void* )
 {
 	if ( manifold->pointCount <= 0 )
@@ -2194,7 +2196,7 @@ void onPreSolve( b2ShapeId a, b2ShapeId b, b2Manifold* manifold, void* )
 	const b2Vec2 center = b2Body_GetWorldCenter( b2Shape_GetBody( a ) );
 	const b2Vec2 point = b2Add( center, manifold->points[0].anchorA );
 	if ( b2jsPreSolve( a.world0, a.index1, a.generation, b.index1, b.generation, point.x, point.y, manifold->normal.x,
-					   manifold->normal.y ) == 0 )
+					   manifold->normal.y, manifold->points[0].separation ) == 0 )
 		manifold->pointCount = 0;
 }
 

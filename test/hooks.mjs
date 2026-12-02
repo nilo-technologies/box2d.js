@@ -241,15 +241,18 @@ await test( 'callbacks during the step: a custom filter and a pre-solve decide p
 	const through = drop( b2, {
 		floor: preSolve,
 		ball: preSolve,
-		prepare: ( id ) => b2.nilo_World_SetPreSolveCallback( id, ( shapeA, shapeB, point, normal ) =>
+		prepare: ( id ) => b2.nilo_World_SetPreSolveCallback( id, ( shapeA, shapeB, point, normal, separation ) =>
 		{
-			seen.push( { point, normal, aIsFloor: b2.b2Shape_GetType( shapeA ) === b2.b2_polygonShape } );
+			seen.push( { point, normal, separation, aIsFloor: b2.b2Shape_GetType( shapeA ) === b2.b2_polygonShape } );
 			return false;
 		} ),
 	} );
 	near( through.y, FALLS, 0.3, 'pre-solve turned every contact off' );
 	assert.ok( seen.length >= 1 );
-	const { point, normal, aIsFloor } = seen[ 0 ];
+	const { point, normal, separation, aIsFloor } = seen[ 0 ];
+	// The point is midway between the two surfaces: half the separation from the floor's top, at 0.5.
+	near( point[ 1 ] - separation / 2 * Math.sign( normal[ 1 ] ) * ( aIsFloor ? 1 : -1 ), 0.5, 1e-5, 'point on the floor' );
+	assert.ok( Math.abs( separation ) < 0.1, `${separation}` );
 	near( point[ 0 ], 0, 0.01, 'contact x' );
 	near( point[ 1 ], 0.5, 0.1, 'contact y' );
 	near( Math.abs( normal[ 1 ] ), 1, 1e-4, 'normal' );
@@ -257,7 +260,15 @@ await test( 'callbacks during the step: a custom filter and a pre-solve decide p
 	let solved = 0;
 	near( drop( b2, { floor: preSolve, ball: preSolve, prepare: ( id ) => b2.nilo_World_SetPreSolveCallback( id, () => ( solved++, true ) ) } ).y, RESTS, 0.001, 'pre-solve kept the contact' );
 	// Box2D asks again only when the two bodies have moved against each other (contact recycling).
-	assert.ok( solved >= 1, `${solved}` );
+	assert.ok( solved >= 1 && solved < 10, `${solved}` );
+	// Without recycling it is asked every step the ball touches: Unity asks 75 times in these 100 steps.
+	let everyStep = 0;
+	near( drop( b2, { floor: preSolve, ball: preSolve, prepare: ( id ) =>
+	{
+		b2.b2World_SetContactRecycleDistance( id, 0 );
+		b2.nilo_World_SetPreSolveCallback( id, () => ( everyStep++, true ) );
+	} } ).y, RESTS, 0.001, 'pre-solve every step' );
+	assert.ok( everyStep >= 70 && everyStep <= 80, `${everyStep}` );
 
 	// A callback may read, and may not change the world it is called from.
 	const outcome = [];

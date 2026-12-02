@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5
+
+- The pre-solve callback gets the contact point's separation as a fifth argument.
+- An instance holds 128 worlds by default (was 16), all Box2D holds; an empty world takes about 85 KiB.
+
 ## 0.1.4
 
 Additions; nothing a 0.1.3 caller does changes, and the pile steps to the same bits.

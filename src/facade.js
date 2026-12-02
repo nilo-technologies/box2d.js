@@ -91,7 +91,7 @@ var b2jsHooks = { filter: () => 1, preSolve: () => 1 };
 		{
 			const a = { index1: a1, world0, generation: aGeneration };
 			const b = { index1: b1, world0, generation: bGeneration };
-			return ( more === undefined ? callback( a, b ) : callback( a, b, more[ 0 ], more[ 1 ] ) ) === false ? 0 : 1;
+			return ( more === undefined ? callback( a, b ) : callback( a, b, more[ 0 ], more[ 1 ], more[ 2 ] ) ) === false ? 0 : 1;
 		}
 		catch ( error )
 		{
@@ -104,8 +104,8 @@ var b2jsHooks = { filter: () => 1, preSolve: () => 1 };
 		}
 	};
 	b2jsHooks.filter = ( world0, a1, aGeneration, b1, bGeneration ) => run( filters, world0, a1, aGeneration, b1, bGeneration );
-	b2jsHooks.preSolve = ( world0, a1, aGeneration, b1, bGeneration, px, py, nx, ny ) =>
-		run( preSolves, world0, a1, aGeneration, b1, bGeneration, [ [ px, py ], [ nx, ny ] ] );
+	b2jsHooks.preSolve = ( world0, a1, aGeneration, b1, bGeneration, px, py, nx, ny, separation ) =>
+		run( preSolves, world0, a1, aGeneration, b1, bGeneration, [ [ px, py ], [ nx, ny ], separation ] );
 
 	const refusal = ( name, code ) =>
 	{

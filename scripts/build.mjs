@@ -146,8 +146,9 @@ const METHOD_TYPES = {
 const CALLBACK_TYPES = `/** Whether two shapes may touch; called for a new pair when either shape has enableCustomFiltering. */
 export type nilo_CustomFilterFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId) => boolean;
 /** Whether a touching contact stays on for this step; called when both shapes have
- * enablePreSolveEvents. point is the first contact point in world space, normal points from A to B. */
-export type nilo_PreSolveFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId, point: b2Vec2, normal: b2Vec2) => boolean;`;
+ * enablePreSolveEvents. point is the first contact point in world space, midway between the two
+ * surfaces; normal points from A to B; separation is that point's, negative when they overlap. */
+export type nilo_PreSolveFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId, point: b2Vec2, normal: b2Vec2, separation: number) => boolean;`;
 
 // A callback Box2D calls during a step may call only functions that leave the world's lock
 // alone. src/facade.js allows those IN_CALLBACK matches, less LOCKED: that set must be exactly
@@ -200,7 +201,7 @@ export interface Box2DHost {
    * another trap), or null. Every call on a retired instance throws; make a new instance. */
   readonly retired: string | null;
   /** Sets what the instance may hold at once; a limit left out keeps its value. A call that
-   * would pass a limit throws and creates nothing. Defaults: 16 worlds, 65,536 bodies,
+   * would pass a limit throws and creates nothing. Defaults: 128 worlds (all Box2D holds), 65,536 bodies,
    * 131,072 shapes, 65,536 joints, 64 trees, 262,144 tree proxies. */
   setLimits(limits: Partial<Box2DLimits>): void;
   limits(): Box2DLimits;
