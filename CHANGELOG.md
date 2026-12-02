@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6
+
+- `nilo_Body_GetContactData` and `nilo_Shape_GetContactData` write 14 floats a point (were 10), so `NILO_CONTACT_STRIDE` is 32: the point in world space, `baseSeparation` and `id` are new, and the order changed. Readers by position must follow.
+
 ## 0.1.5
 
 - The pre-solve callback gets the contact point's separation as a fifth argument.

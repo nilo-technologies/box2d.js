@@ -195,7 +195,41 @@ for ( const [ name, Box2D ] of Object.entries( builds ) )
 		const contactIds = new Int32Array( 9 * 16 );
 		const contactValues = new Float32Array( b2.NILO_CONTACT_STRIDE * 16 );
 		const first = { index1: ids[ 0 ], world0: ids[ 1 ], generation: ids[ 2 ] };
-		b2.nilo_Body_GetContactData( contactIds, contactValues, first );
+		assert.equal( b2.NILO_CONTACT_STRIDE, 32 );
+		// The first body rests on the ground: each contact names it, and its first point is in
+		// world space, anchorA from body A's center of mass, near the body's underside.
+		const touching = b2.nilo_Body_GetContactData( contactIds, contactValues, first );
+		assert.ok( touching >= 1 && touching <= 16, `${touching}` );
+		for ( let i = 0; i < touching; i++ )
+		{
+			const at = b2.NILO_CONTACT_STRIDE * i;
+			const shapeA = { index1: contactIds[ 9 * i ], world0: contactIds[ 9 * i + 1 ], generation: contactIds[ 9 * i + 2 ] };
+			const shapeB = { index1: contactIds[ 9 * i + 3 ], world0: contactIds[ 9 * i + 4 ], generation: contactIds[ 9 * i + 5 ] };
+			const bodies = [ b2.b2Shape_GetBody( shapeA ), b2.b2Shape_GetBody( shapeB ) ];
+			assert.ok( bodies.some( ( body ) => body.index1 === first.index1 ) );
+			const pointCount = contactValues[ at + 3 ];
+			assert.ok( pointCount === 1 || pointCount === 2 );
+			const centerA = b2.b2Body_GetWorldCenter( bodies[ 0 ] );
+			for ( let k = 0; k < pointCount; k++ )
+			{
+				const point = at + 4 + 14 * k;
+				assert.ok( Math.abs( contactValues[ point + 4 ] - ( centerA[ 0 ] + contactValues[ point ] ) ) < 1e-4 );
+				assert.ok( Math.abs( contactValues[ point + 5 ] - ( centerA[ 1 ] + contactValues[ point + 1 ] ) ) < 1e-4 );
+				// separation and baseSeparation: within Box2D's speculative margin of touching.
+				assert.ok( Math.abs( contactValues[ point + 6 ] ) < 0.1 && Math.abs( contactValues[ point + 7 ] ) < 0.1 );
+				assert.ok( Number.isInteger( contactValues[ point + 12 ] ) && contactValues[ point + 12 ] >= 0 && contactValues[ point + 12 ] <= 0xffff );
+				assert.ok( contactValues[ point + 13 ] === 0 || contactValues[ point + 13 ] === 1 );
+			}
+			// A point the contact does not have reads as zeros.
+			if ( pointCount === 1 ) assert.ok( contactValues.subarray( at + 18, at + 32 ).every( ( value ) => value === 0 ) );
+		}
+		// More contacts than fit: what fits is written, and all are counted.
+		const oneId = new Int32Array( 9 );
+		const oneValue = new Float32Array( b2.NILO_CONTACT_STRIDE );
+		assert.equal( b2.nilo_Body_GetContactData( oneId, oneValue, first ), touching );
+		assert.deepEqual( [ ...oneId ], [ ...contactIds.subarray( 0, 9 ) ] );
+		assert.deepEqual( [ ...oneValue ], [ ...contactValues.subarray( 0, b2.NILO_CONTACT_STRIDE ) ] );
+		assert.equal( b2.nilo_Body_GetContactData( new Int32Array( 0 ), new Float32Array( 0 ), first ), touching );
 		assert.equal( b2.nilo_DestroyBodies( ids.subarray( 0, 30 ) ), 10 );
 		assert.equal( b2.b2Body_IsValid( first ), false );
 		b2.nilo_Body_GetTransforms( transforms, ids );

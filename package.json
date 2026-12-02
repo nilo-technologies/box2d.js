@@ -1,6 +1,6 @@
 {
   "name": "box2d.js",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "WebAssembly bindings for Box2D v3, Erin Catto's 2D physics engine, shaped like box3d.js",
   "type": "module",
   "exports": {

@@ -91,7 +91,7 @@ Each batch call crosses the boundary once and fills or reads typed arrays the ca
 | `nilo_Body_CreatePolygonShapes(outIds, bodyId, def, counts, vertices, radii)` | the hull of each polygon's points; the null id when there is none |
 | `nilo_DestroyBodies(ids)`, `nilo_DestroyShapes(ids, updateBodyMass)`, `nilo_DestroyJoints(ids)` | invalid ids skipped |
 | `nilo_Body_GetShapes` / `GetJoints`, `nilo_Chain_GetSegments`, `nilo_Shape_GetSensorData(out, id)` | id triples |
-| `nilo_Body_GetContactData` / `nilo_Shape_GetContactData(outIds, outValues, id)` | 9 ints (shape A, shape B, contact) and `NILO_CONTACT_STRIDE` (24) floats per contact |
+| `nilo_Body_GetContactData` / `nilo_Shape_GetContactData(outIds, outValues, id)` | 9 ints (shape A, shape B, contact) and `NILO_CONTACT_STRIDE` (32) floats per contact: normal x, y, rollingImpulse, pointCount, then two points of 14: anchorA x, y, anchorB x, y, point x, y (world space), separation, baseSeparation, normalImpulse, tangentImpulse, totalNormalImpulse, normalVelocity, id, persisted |
 | `nilo_World_GetEventCounts(out, worldId)` | 7 counts: contact begin, end, hit, sensor begin, end, joint, body move. Returns 7 |
 | `nilo_World_GetContactBeginEvents` / `EndEvents(out, worldId)` | 9 ints per event |
 | `nilo_World_GetContactHitEvents(outIds, outValues, worldId)` | 9 ints and 5 floats (point, normal, approach speed) |

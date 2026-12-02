@@ -780,9 +780,12 @@ int shapeGetSensorData( val out, b2ShapeId shapeId )
 
 // Per contact: 9 ints (shapeIdA, shapeIdB, contactId triples) and CONTACT_STRIDE floats:
 // normal x, y, rollingImpulse, pointCount, then two points of anchorA x, y, anchorB x, y,
-// separation, normalImpulse, tangentImpulse, totalNormalImpulse, normalVelocity, persisted.
+// point x, y (in world space: anchorA from body A's center of mass), separation, baseSeparation
+// (the separation the contact has kept while Box2D recycles it), normalImpulse, tangentImpulse,
+// totalNormalImpulse, normalVelocity, id, persisted. A read that finds more contacts than fit
+// writes those that fit and returns how many there are.
 constexpr int CONTACT_ID_STRIDE = 9;
-constexpr int CONTACT_POINT_STRIDE = 10;
+constexpr int CONTACT_POINT_STRIDE = 14;
 constexpr int CONTACT_STRIDE = 4 + 2 * CONTACT_POINT_STRIDE;
 std::vector<b2ContactData> g_contacts;
 
@@ -804,6 +807,8 @@ int writeContacts( val& outIds, val& outValues, int total )
 		v[1] = c.manifold.normal.y;
 		v[2] = c.manifold.rollingImpulse;
 		v[3] = (float)c.manifold.pointCount;
+		const b2Vec2 centerA =
+			c.manifold.pointCount > 0 ? b2Body_GetWorldCenter( b2Shape_GetBody( c.shapeIdA ) ) : b2Vec2_zero;
 		for ( int k = 0; k < c.manifold.pointCount && k < 2; ++k )
 		{
 			const b2ManifoldPoint& m = c.manifold.points[k];
@@ -812,12 +817,16 @@ int writeContacts( val& outIds, val& outValues, int total )
 			p[1] = m.anchorA.y;
 			p[2] = m.anchorB.x;
 			p[3] = m.anchorB.y;
-			p[4] = m.separation;
-			p[5] = m.normalImpulse;
-			p[6] = m.tangentImpulse;
-			p[7] = m.totalNormalImpulse;
-			p[8] = m.normalVelocity;
-			p[9] = m.persisted ? 1.0f : 0.0f;
+			p[4] = centerA.x + m.anchorA.x;
+			p[5] = centerA.y + m.anchorA.y;
+			p[6] = m.separation;
+			p[7] = m.baseSeparation;
+			p[8] = m.normalImpulse;
+			p[9] = m.tangentImpulse;
+			p[10] = m.totalNormalImpulse;
+			p[11] = m.normalVelocity;
+			p[12] = (float)m.id;
+			p[13] = m.persisted ? 1.0f : 0.0f;
 		}
 	}
 	writeArray( outIds, g_outInts.data(), g_outInts.size() );
