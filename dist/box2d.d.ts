@@ -2,18 +2,6 @@
 interface WasmModule {
 }
 
-export interface ClassHandle {
-  isAliasOf(other: ClassHandle): boolean;
-  delete(): void;
-  deleteLater(): this;
-  isDeleted(): boolean;
-  // @ts-ignore - If targeting lower than ESNext, this symbol might not exist.
-  [Symbol.dispose](): void;
-  clone(): this;
-}
-export interface b2DynamicTree extends ClassHandle {
-}
-
 export type b2MotionLocks = {
   linearX: boolean,
   linearY: boolean,
@@ -62,6 +50,11 @@ export type b2Version = {
   major: number,
   minor: number,
   revision: number
+};
+
+export type b2DynamicTree = {
+  index1: number,
+  generation: number
 };
 
 export type b2ContactId = {
@@ -510,12 +503,8 @@ export type b2ChainDef = {
 };
 
 interface EmbindModule {
-  b2DynamicTree: {};
-  b2DestroyDynamicTree(tree: b2DynamicTree | null): void;
   b2IsDoublePrecision(): boolean;
   b2IsAVX2Available(): boolean;
-  b2DestroyWorld(worldId: b2WorldId): void;
-  b2World_IsValid(id: b2WorldId): boolean;
   b2World_EnableSleeping(worldId: b2WorldId, flag: boolean): void;
   b2World_IsSleepingEnabled(worldId: b2WorldId): boolean;
   b2World_EnableContinuous(worldId: b2WorldId, flag: boolean): void;
@@ -526,8 +515,9 @@ interface EmbindModule {
   b2World_IsWarmStartingEnabled(worldId: b2WorldId): boolean;
   b2World_EnableSSE2Fallback(worldId: b2WorldId, flag: boolean): void;
   b2World_RebuildStaticTree(worldId: b2WorldId): void;
+  b2World_IsValid(id: b2WorldId): boolean;
+  b2DestroyWorld(worldId: b2WorldId): void;
   b2DestroyBody(bodyId: b2BodyId): void;
-  b2Body_IsValid(id: b2BodyId): boolean;
   b2Body_ClearForces(bodyId: b2BodyId): void;
   b2Body_UpdateMassFromShapes(bodyId: b2BodyId): void;
   b2Body_IsAwake(bodyId: b2BodyId): boolean;
@@ -547,8 +537,8 @@ interface EmbindModule {
   b2Body_GetWorld(bodyId: b2BodyId): b2WorldId;
   b2Body_SetMotionLocks(bodyId: b2BodyId, locks: b2MotionLocks): void;
   b2Body_GetMotionLocks(bodyId: b2BodyId): b2MotionLocks;
+  b2Body_IsValid(id: b2BodyId): boolean;
   b2DestroyShape(shapeId: b2ShapeId, updateBodyMass: boolean): void;
-  b2Shape_IsValid(id: b2ShapeId): boolean;
   b2Shape_GetBody(shapeId: b2ShapeId): b2BodyId;
   b2Shape_GetWorld(shapeId: b2ShapeId): b2WorldId;
   b2Shape_IsSensor(shapeId: b2ShapeId): boolean;
@@ -560,8 +550,8 @@ interface EmbindModule {
   b2Shape_ArePreSolveEventsEnabled(shapeId: b2ShapeId): boolean;
   b2Shape_EnableHitEvents(shapeId: b2ShapeId, flag: boolean): void;
   b2Shape_AreHitEventsEnabled(shapeId: b2ShapeId): boolean;
+  b2Shape_IsValid(id: b2ShapeId): boolean;
   b2DestroyJoint(jointId: b2JointId): void;
-  b2Joint_IsValid(id: b2JointId): boolean;
   b2Joint_GetBodyA(jointId: b2JointId): b2BodyId;
   b2Joint_GetBodyB(jointId: b2JointId): b2BodyId;
   b2Joint_GetWorld(jointId: b2JointId): b2WorldId;
@@ -592,6 +582,7 @@ interface EmbindModule {
   b2WheelJoint_IsLimitEnabled(jointId: b2JointId): boolean;
   b2WheelJoint_EnableMotor(jointId: b2JointId, enableMotor: boolean): void;
   b2WheelJoint_IsMotorEnabled(jointId: b2JointId): boolean;
+  b2Joint_IsValid(id: b2JointId): boolean;
   b2DestroyChain(chainId: b2ChainId): void;
   b2Shape_GetParentChain(shapeId: b2ShapeId): b2ChainId;
   b2Chain_GetWorld(chainId: b2ChainId): b2WorldId;
@@ -617,6 +608,8 @@ interface EmbindModule {
   NILO_CONTACT_STRIDE: number;
   b2World_GetMaxCapacity(worldId: b2WorldId): b2Capacity;
   b2GetVersion(): b2Version;
+  b2DestroyDynamicTree(tree: b2DynamicTree): void;
+  b2DynamicTree_IsValid(tree: b2DynamicTree): boolean;
   b2World_SetRestitutionIterations(worldId: b2WorldId, iterations: number): void;
   b2World_GetRestitutionIterations(worldId: b2WorldId): number;
   b2World_GetAwakeBodyCount(worldId: b2WorldId): number;
@@ -631,10 +624,10 @@ interface EmbindModule {
   b2Body_SetType(bodyId: b2BodyId, type: number): void;
   b2Shape_GetType(shapeId: b2ShapeId): number;
   b2Joint_GetType(jointId: b2JointId): number;
-  b2CreateDynamicTree(proxyCapacity: number): b2DynamicTree | null;
-  b2DestroyTreeProxy(tree: b2DynamicTree | null, proxyId: number): void;
-  b2DynamicTree_GetHeight(tree: b2DynamicTree | null): number;
-  b2DynamicTree_GetProxyCount(tree: b2DynamicTree | null): number;
+  b2CreateDynamicTree(proxyCapacity: number): b2DynamicTree;
+  b2DestroyTreeProxy(tree: b2DynamicTree, proxyId: number): void;
+  b2DynamicTree_GetHeight(tree: b2DynamicTree): number;
+  b2DynamicTree_GetProxyCount(tree: b2DynamicTree): number;
   b2Contact_IsValid(id: b2ContactId): boolean;
   b2DefaultFilter(): b2Filter;
   b2Shape_GetFilter(shapeId: b2ShapeId): b2Filter;
@@ -643,25 +636,25 @@ interface EmbindModule {
   b2World_GetStateHash(worldId: b2WorldId): bigint;
   b2Shape_SetUserMaterial(shapeId: b2ShapeId, material: bigint): void;
   b2Shape_GetUserMaterial(shapeId: b2ShapeId): bigint;
-  b2DynamicTree_SetCategoryBits(tree: b2DynamicTree | null, proxyId: number, categoryBits: bigint): void;
-  b2DynamicTree_GetCategoryBits(tree: b2DynamicTree | null, proxyId: number): bigint;
-  b2DynamicTree_GetUserData(tree: b2DynamicTree | null, proxyId: number): bigint;
-  b2IsValidAABB(aabb: b2AABB): boolean;
+  b2DynamicTree_SetCategoryBits(tree: b2DynamicTree, proxyId: number, categoryBits: bigint): void;
+  b2DynamicTree_GetCategoryBits(tree: b2DynamicTree, proxyId: number): bigint;
+  b2DynamicTree_GetUserData(tree: b2DynamicTree, proxyId: number): bigint;
   b2World_GetBounds(worldId: b2WorldId): b2AABB;
+  b2IsValidAABB(aabb: b2AABB): boolean;
   b2Body_ComputeBounds(bodyId: b2BodyId): b2AABB;
   b2Shape_GetBounds(shapeId: b2ShapeId): b2AABB;
-  b2CreateTreeProxy(tree: b2DynamicTree | null, aabb: b2AABB, categoryBits: bigint, userData: bigint): number;
-  b2DynamicTree_MoveProxy(tree: b2DynamicTree | null, proxyId: number, aabb: b2AABB): void;
-  b2DynamicTree_GetRootBounds(tree: b2DynamicTree | null): b2AABB;
-  b2DynamicTree_GetProxyBounds(tree: b2DynamicTree | null, proxyId: number): b2AABB;
-  b2Shape_GetSegment(shapeId: b2ShapeId): b2Segment;
+  b2CreateTreeProxy(tree: b2DynamicTree, aabb: b2AABB, categoryBits: bigint, userData: bigint): number;
+  b2DynamicTree_MoveProxy(tree: b2DynamicTree, proxyId: number, aabb: b2AABB): void;
+  b2DynamicTree_GetRootBounds(tree: b2DynamicTree): b2AABB;
+  b2DynamicTree_GetProxyBounds(tree: b2DynamicTree, proxyId: number): b2AABB;
   b2Shape_SetSegment(shapeId: b2ShapeId, segment: b2Segment): void;
-  b2Shape_GetChainSegment(shapeId: b2ShapeId): b2ChainSegment;
+  b2Shape_GetSegment(shapeId: b2ShapeId): b2Segment;
   b2Shape_SetChainSegment(shapeId: b2ShapeId, chainSegment: b2ChainSegment): void;
-  b2IsValidVec2(v: b2Vec2): boolean;
-  b2IsValidPos(p: b2Vec2): boolean;
+  b2Shape_GetChainSegment(shapeId: b2ShapeId): b2ChainSegment;
   b2World_SetGravity(worldId: b2WorldId, gravity: b2Vec2): void;
   b2World_GetGravity(worldId: b2WorldId): b2Vec2;
+  b2IsValidVec2(v: b2Vec2): boolean;
+  b2IsValidPos(p: b2Vec2): boolean;
   b2Body_GetPosition(bodyId: b2BodyId): b2Vec2;
   b2Body_GetLocalPoint(bodyId: b2BodyId, worldPoint: b2Vec2): b2Vec2;
   b2Body_GetWorldPoint(bodyId: b2BodyId, localPoint: b2Vec2): b2Vec2;
@@ -701,19 +694,19 @@ interface EmbindModule {
   b2IsValidPlane(a: b2Plane): boolean;
   b2DefaultSurfaceMaterial(): b2SurfaceMaterial;
   b2Shape_GetSurfaceMaterial(shapeId: b2ShapeId): b2SurfaceMaterial;
-  b2Chain_GetSurfaceMaterial(chainId: b2ChainId, segmentIndex: number): b2SurfaceMaterial;
   b2Shape_SetSurfaceMaterial(shapeId: b2ShapeId, material: b2SurfaceMaterial): void;
+  b2Chain_GetSurfaceMaterial(chainId: b2ChainId, segmentIndex: number): b2SurfaceMaterial;
   b2Chain_SetAllSurfaceMaterials(chainId: b2ChainId, material: b2SurfaceMaterial): void;
   b2Chain_SetSurfaceMaterial(chainId: b2ChainId, material: b2SurfaceMaterial, segmentIndex: number): void;
   b2Body_SetMassData(bodyId: b2BodyId, massData: b2MassData): void;
   b2Body_GetMassData(bodyId: b2BodyId): b2MassData;
   b2Shape_ComputeMassData(shapeId: b2ShapeId): b2MassData;
-  b2Shape_GetCircle(shapeId: b2ShapeId): b2Circle;
   b2Shape_SetCircle(shapeId: b2ShapeId, circle: b2Circle): void;
+  b2Shape_GetCircle(shapeId: b2ShapeId): b2Circle;
   b2ComputeCircleBounds(shape: b2Circle, transform: b2Transform): b2AABB;
   b2PointInCircle(shape: b2Circle, point: b2Vec2): boolean;
-  b2Shape_GetCapsule(shapeId: b2ShapeId): b2Capsule;
   b2Shape_SetCapsule(shapeId: b2ShapeId, capsule: b2Capsule): void;
+  b2Shape_GetCapsule(shapeId: b2ShapeId): b2Capsule;
   b2ComputeCapsuleBounds(shape: b2Capsule, transform: b2Transform): b2AABB;
   b2PointInCapsule(shape: b2Capsule, point: b2Vec2): boolean;
   b2IsValidRay(input: b2RayCastInput): boolean;
@@ -755,11 +748,6 @@ interface EmbindModule {
   b2CreateWheelJoint(worldId: b2WorldId, def: b2WheelJointDef): b2JointId;
   nilo_DefaultBuoyancyInput(): nilo_BuoyancyInput;
   nilo_DefaultDrawOptions(): nilo_DrawOptions;
-  b2IsValidFloat(a: number): boolean;
-  b2Atan2(y: number, x: number): number;
-  b2ComputeCosSin(radians: number): b2CosSin;
-  b2GetLengthUnitsPerMeter(): number;
-  b2World_Step(worldId: b2WorldId, timeStep: number, subStepCount: number): void;
   b2World_SetRestitutionThreshold(worldId: b2WorldId, value: number): void;
   b2World_GetRestitutionThreshold(worldId: b2WorldId): number;
   b2World_SetHitEventThreshold(worldId: b2WorldId, value: number): void;
@@ -769,6 +757,10 @@ interface EmbindModule {
   b2World_GetContactRecycleDistance(worldId: b2WorldId): number;
   b2World_SetMaxLinearSpeed(worldId: b2WorldId, maximumLinearSpeed: number): void;
   b2World_GetMaxLinearSpeed(worldId: b2WorldId): number;
+  b2IsValidFloat(a: number): boolean;
+  b2Atan2(y: number, x: number): number;
+  b2ComputeCosSin(radians: number): b2CosSin;
+  b2GetLengthUnitsPerMeter(): number;
   b2Body_GetAngularVelocity(bodyId: b2BodyId): number;
   b2Body_SetAngularVelocity(bodyId: b2BodyId, angularVelocity: number): void;
   b2Body_SetTargetTransform(bodyId: b2BodyId, target: b2Transform, timeStep: number, wake: boolean): void;
@@ -900,20 +892,21 @@ interface EmbindModule {
   b2WheelJoint_SetMaxMotorTorque(jointId: b2JointId, torque: number): void;
   b2WheelJoint_GetMaxMotorTorque(jointId: b2JointId): number;
   b2WheelJoint_GetCurrentMotorTorque(jointId: b2JointId): number;
+  b2World_Step(worldId: b2WorldId, timeStep: number, subStepCount: number): void;
   b2World_CastMover(worldId: b2WorldId, mover: b2Capsule, translation: b2Vec2, filter: b2QueryFilter): number;
   b2ComputeCircleMass(shape: b2Circle, density: number): b2MassData;
   b2ComputeCapsuleMass(shape: b2Capsule, density: number): b2MassData;
-  b2DynamicTree_GetAreaRatio(tree: b2DynamicTree | null): number;
+  b2DynamicTree_GetAreaRatio(tree: b2DynamicTree): number;
   nilo_World_ApplyBuoyancy(worldId: b2WorldId, aabb: b2AABB, input: nilo_BuoyancyInput, timeStep: number): number;
   nilo_Body_ApplyBuoyancy(bodyId: b2BodyId, input: nilo_BuoyancyInput, timeStep: number): number;
+  b2CreatePolygonShape(bodyId: b2BodyId, def: b2ShapeDef, polygon: b2Polygon): b2ShapeId;
+  b2Shape_SetPolygon(shapeId: b2ShapeId, polygon: b2Polygon): void;
+  b2Shape_GetPolygon(shapeId: b2ShapeId): b2Polygon;
   b2MakeSquare(halfWidth: number): b2Polygon;
   b2MakeBox(halfWidth: number, halfHeight: number): b2Polygon;
   b2MakeRoundedBox(halfWidth: number, halfHeight: number, radius: number): b2Polygon;
   b2MakeOffsetBox(halfWidth: number, halfHeight: number, center: b2Vec2, rotation: b2Rot): b2Polygon;
   b2MakeOffsetRoundedBox(halfWidth: number, halfHeight: number, center: b2Vec2, rotation: b2Rot, radius: number): b2Polygon;
-  b2Shape_GetPolygon(shapeId: b2ShapeId): b2Polygon;
-  b2CreatePolygonShape(bodyId: b2BodyId, def: b2ShapeDef, polygon: b2Polygon): b2ShapeId;
-  b2Shape_SetPolygon(shapeId: b2ShapeId, polygon: b2Polygon): void;
   b2TransformPolygon(transform: b2Transform, polygon: b2Polygon): b2Polygon;
   b2ComputePolygonMass(shape: b2Polygon, density: number): b2MassData;
   b2ComputePolygonBounds(shape: b2Polygon, transform: b2Transform): b2AABB;
@@ -939,7 +932,7 @@ interface EmbindModule {
   b2ComputeHull(points: b2Vec2[]): b2Hull;
   b2MakeProxy(points: b2Vec2[], radius: number): b2ShapeProxy;
   b2MakeOffsetProxy(points: b2Vec2[], radius: number, position: b2Vec2, rotation: b2Rot): b2ShapeProxy;
-  nilo_DynamicTree_OverlapAABB(out: Int32Array, tree: b2DynamicTree | null, aabb: b2AABB, maskBits: bigint): number;
+  nilo_DynamicTree_OverlapAABB(out: Int32Array, tree: b2DynamicTree, aabb: b2AABB, maskBits: bigint): number;
   nilo_Body_GetShapes(out: Int32Array, bodyId: b2BodyId): number;
   nilo_Body_GetJoints(out: Int32Array, bodyId: b2BodyId): number;
   nilo_Chain_GetSegments(out: Int32Array, chainId: b2ChainId): number;
@@ -964,7 +957,7 @@ interface EmbindModule {
   nilo_Body_CreateCapsuleShapes(outIds: Int32Array, bodyId: b2BodyId, def: b2ShapeDef, values: Float32Array): number;
   nilo_Body_CreateSegmentShapes(outIds: Int32Array, bodyId: b2BodyId, def: b2ShapeDef, values: Float32Array): number;
   nilo_Body_CreatePolygonShapes(outIds: Int32Array, bodyId: b2BodyId, def: b2ShapeDef, counts: Int32Array, vertices: Float32Array, radii: Float32Array): number;
-  nilo_World_GetEventCounts(out: Int32Array, worldId: b2WorldId): void;
+  nilo_World_GetEventCounts(out: Int32Array, worldId: b2WorldId): number;
   nilo_World_GetContactBeginEvents(out: Int32Array, worldId: b2WorldId): number;
   nilo_World_GetContactEndEvents(out: Int32Array, worldId: b2WorldId): number;
   nilo_World_GetContactHitEvents(outIds: Int32Array, outValues: Float32Array, worldId: b2WorldId): number;
@@ -979,5 +972,32 @@ interface EmbindModule {
   nilo_World_Draw(out: Float32Array, worldId: b2WorldId, options: nilo_DrawOptions): number;
 }
 
-export type Box2DModule = WasmModule & EmbindModule;
-export default function Box2DFactory (options?: unknown): Promise<Box2DModule>;
+/** What one instance may hold at once, and holds. */
+export interface Box2DLimits {
+  worlds: number;
+  bodies: number;
+  shapes: number;
+  joints: number;
+  trees: number;
+  treeProxies: number;
+}
+/** For the embedding page or runtime, not for sandboxed code. */
+export interface Box2DHost {
+  /** Why the instance can no longer be used (a failed Box2D assertion, memory exhaustion or
+   * another trap), or null. Every call on a retired instance throws; make a new instance. */
+  readonly retired: string | null;
+  /** Sets what the instance may hold at once; a limit left out keeps its value. A call that
+   * would pass a limit throws and creates nothing. Defaults: 16 worlds, 65,536 bodies,
+   * 131,072 shapes, 65,536 joints, 64 trees, 262,144 tree proxies. */
+  setLimits(limits: Partial<Box2DLimits>): void;
+  limits(): Box2DLimits;
+  /** What the instance holds now. */
+  counts(): Box2DLimits;
+  /** The size of the instance's memory, which grows and never shrinks (1 GiB at most). */
+  memoryBytes(): number;
+  /** Box2D log lines dropped so far. A refused input is not dropped: its call throws. */
+  droppedLogs(): number;
+}
+export type Box2DModule = WasmModule & EmbindModule & { readonly host: Box2DHost };
+/** Each call makes a new instance with memory of its own. Options are passed on to Emscripten's module object. */
+export default function Box2DFactory (options?: { [option: string]: unknown }): Promise<Box2DModule>;

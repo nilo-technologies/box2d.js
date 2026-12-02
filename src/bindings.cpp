@@ -25,6 +25,10 @@
 //   as (index1, world0, generation) triples. A read that can find more records than fit writes
 //   what fits and returns the total, so the caller can grow its arrays and call again.
 //
+// * Nothing throws through Wasm frames. A refused call (an invalid id, a wrong argument, a limit)
+//   records an error code and returns a default; src/facade.js throws once the call is back.
+//   Every id is checked against Box2D's generation counters before Box2D sees it.
+//
 // * Single-threaded: no pthreads, so world callbacks never run on another thread.
 
 #include <emscripten/bind.h>
@@ -39,31 +43,333 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 using namespace emscripten;
 
-// Error messages live on the JS side: decoding a C++ string out of growable wasm memory fails
-// in browsers (TextDecoder rejects resizable ArrayBuffers). Keep the order in sync.
-enum BindingError
-{
-	e_idsLength,
-	e_valuesLength,
-	e_outLength,
-	e_countsLength,
-};
-EM_JS( void, b2jsThrowRangeError, ( int code ), {
-	const messages = [
-		"ids length must be a multiple of 3 (index1, world0, generation)",
-		"values array is shorter than the ids need",
-		"out array is shorter than the ids need",
-		"counts, vertices and radii do not agree",
-	];
-	throw new RangeError( "box2d.js: " + messages[code] );
+// Arguments cross in these helpers, which answer -1 for a wrong value and never throw: a JS
+// exception may not pass through the C++ frames that call them.
+EM_JS( int, b2jsLength, ( EM_VAL handle, int kind ), {
+	try
+	{
+		const value = Emval.toValue( handle );
+		return value instanceof ( kind ? Float32Array : Int32Array ) ? value.length : -1;
+	}
+	catch
+	{
+		return -1;
+	}
+} );
+EM_JS( int, b2jsCopyIn, ( EM_VAL handle, void* into, int count, int kind ), {
+	try
+	{
+		const value = Emval.toValue( handle );
+		if ( value.length !== count ) return -1;
+		( kind ? HEAPF32 : HEAP32 ).set( value, into >> 2 );
+		return 0;
+	}
+	catch
+	{
+		return -1;
+	}
+} );
+EM_JS( int, b2jsCopyOut, ( EM_VAL handle, const void* from, int count, int kind ), {
+	try
+	{
+		Emval.toValue( handle ).set( ( kind ? HEAPF32 : HEAP32 ).subarray( from >> 2, ( from >> 2 ) + count ) );
+		return 0;
+	}
+	catch
+	{
+		return -1;
+	}
+} );
+// A list of [x, y] pairs into floats: the points read, at most capacity, or -1.
+EM_JS( int, b2jsReadPoints, ( EM_VAL handle, float* into, int capacity ), {
+	try
+	{
+		const points = Emval.toValue( handle );
+		if ( !Array.isArray( points ) ) return -1;
+		const count = Math.min( points.length, capacity );
+		const at = into >> 2;
+		for ( let i = 0; i < count; i++ )
+		{
+			const point = points[i];
+			if ( !Array.isArray( point ) || point.length !== 2 || typeof point[0] !== "number" || typeof point[1] !== "number" ) return -1;
+			HEAPF32[at + 2 * i] = point[0];
+			HEAPF32[at + 2 * i + 1] = point[1];
+		}
+		return count;
+	}
+	catch
+	{
+		return -1;
+	}
+} );
+// The length of a JS array, or -1.
+EM_JS( int, b2jsArrayLength, ( EM_VAL handle ), {
+	try
+	{
+		const value = Emval.toValue( handle );
+		return Array.isArray( value ) ? value.length : -1;
+	}
+	catch
+	{
+		return -1;
+	}
 } );
 
 namespace
 {
+// ---- errors -----------------------------------------------------------------------------------
+// Nothing here throws: a JS exception through Wasm frames would leak the stack and every `val`
+// on it. A refused call records a code, returns a default, and the JS wrapper (src/facade.js)
+// throws after the call has returned. Keep the codes in sync with MESSAGES there.
+enum BindingError
+{
+	e_none,
+	e_idsLength,
+	e_valuesLength,
+	e_outLength,
+	e_countsLength,
+	e_world,
+	e_body,
+	e_shape,
+	e_joint,
+	e_chain,
+	e_contact,
+	e_tree,
+	e_proxy,
+	e_shapeType,
+	e_jointType,
+	e_sameWorld,
+	e_argument,
+	e_worldLimit,
+	e_bodyLimit,
+	e_shapeLimit,
+	e_jointLimit,
+	e_treeLimit,
+	e_proxyLimit,
+	e_worldCapacity,
+	e_box2d,
+	e_assert,
+	e_memory,
+};
+
+// What the JS wrapper reads after each call, and after a trap.
+struct State
+{
+	int32_t error;
+	// Box2D log lines that were not a refused input (dropped, counted).
+	int32_t dropped;
+	// The refused input Box2D named, the failed assertion, or what ran out.
+	char message[512];
+};
+State g_state = {};
+
+// Records the first error of a call. Returns false, so `return ok || fail( code )` reads well.
+bool fail( int code )
+{
+	if ( g_state.error == e_none )
+		g_state.error = code;
+	return false;
+}
+
+// For the many entry points that return a count.
+int failed( int code )
+{
+	fail( code );
+	return 0;
+}
+
+void setMessage( const char* text )
+{
+	snprintf( g_state.message, sizeof( g_state.message ), "%s", text );
+}
+
+// Box2D logs each input it refuses (B2_CHECK_INPUT), asserts the same condition and returns:
+// that becomes the call's error. The condition is kept so the assertion can be told from others.
+constexpr char REFUSED[] = "invalid input: ";
+char g_refused[512] = "";
+
+void onLog( const char* message )
+{
+	if ( strncmp( message, REFUSED, sizeof( REFUSED ) - 1 ) != 0 )
+	{
+		g_state.dropped++;
+		return;
+	}
+	snprintf( g_refused, sizeof( g_refused ), "%s", message + sizeof( REFUSED ) - 1 );
+	if ( g_state.error == e_none )
+		setMessage( message );
+	fail( e_box2d );
+}
+
+// A failed assertion means Box2D's state can no longer be trusted: record it and trap. The JS
+// wrapper then retires the module instance. The one exception is the assertion B2_CHECK_INPUT
+// makes on the input it has just logged as refused: Box2D returns right after it, unharmed.
+int onAssert( const char* condition, const char* fileName, int lineNumber )
+{
+	const size_t length = strlen( condition );
+	if ( g_refused[0] != 0 && strncmp( g_refused, condition, length ) == 0 && strncmp( g_refused + length, " in ", 4 ) == 0 )
+	{
+		g_refused[0] = 0;
+		return 0;
+	}
+	const char* name = strrchr( fileName, '/' );
+	snprintf( g_state.message, sizeof( g_state.message ), "%s (%s:%d)", condition, name ? name + 1 : fileName, lineNumber );
+	g_state.error = e_assert;
+	return 1;
+}
+
+// Box2D does not check a failed allocation in a release build: trap instead of writing to null.
+void* allocate( size_t size, int alignment )
+{
+	void* memory = aligned_alloc( (size_t)alignment, size );
+	if ( memory == nullptr )
+	{
+		setMessage( "out of memory" );
+		g_state.error = e_memory;
+		__builtin_trap();
+	}
+	return memory;
+}
+
+void release( void* memory, size_t )
+{
+	free( memory );
+}
+
+struct Startup
+{
+	Startup()
+	{
+		b2SetAllocator( allocate, release );
+		b2SetLogCallback( onLog );
+		b2SetAssertCallback( onAssert );
+	}
+} g_startup;
+
+// ---- limits -----------------------------------------------------------------------------------
+// What one module instance may hold. The embedder sets them (host.setLimits); the defaults keep
+// the instance far below its memory maximum.
+
+struct Limits
+{
+	int32_t worlds;
+	int32_t bodies;
+	int32_t shapes;
+	int32_t joints;
+	int32_t trees;
+	int32_t proxies;
+};
+Limits g_limits = { 16, 65536, 131072, 65536, 64, 262144 };
+
+// The worlds this instance holds, so the counts are sums over them.
+std::vector<b2WorldId> g_worlds;
+int g_treeCount = 0;
+int g_proxyCount = 0;
+
+enum Kind
+{
+	k_worlds,
+	k_bodies,
+	k_shapes,
+	k_joints,
+	k_trees,
+	k_proxies,
+};
+
+int countOf( int kind )
+{
+	if ( kind == k_worlds )
+		return (int)g_worlds.size();
+	if ( kind == k_trees )
+		return g_treeCount;
+	if ( kind == k_proxies )
+		return g_proxyCount;
+	int total = 0;
+	for ( b2WorldId world : g_worlds )
+	{
+		const b2Counters c = b2World_GetCounters( world );
+		total += kind == k_bodies ? c.bodyCount : kind == k_shapes ? c.shapeCount : c.jointCount;
+	}
+	return total;
+}
+
+// Whether `add` more of a kind fit under its limit; records the limit's error if not.
+bool room( int kind, int64_t add )
+{
+	static const int32_t Limits::* const limit[] = { &Limits::worlds, &Limits::bodies, &Limits::shapes,
+													 &Limits::joints, &Limits::trees,  &Limits::proxies };
+	if ( add < 0 || (int64_t)countOf( kind ) + add > (int64_t)( g_limits.*limit[kind] ) )
+		return fail( e_worldLimit + kind );
+	return true;
+}
+
+// ---- ids --------------------------------------------------------------------------------------
+// Every id a call takes is checked against Box2D's generation counters first: a null, stale or
+// made-up id is an error, never a trap, a hang or another object's data.
+
+bool ok( b2WorldId id ) { return b2World_IsValid( id ) || fail( e_world ); }
+bool ok( b2BodyId id ) { return b2Body_IsValid( id ) || fail( e_body ); }
+bool ok( b2ShapeId id ) { return b2Shape_IsValid( id ) || fail( e_shape ); }
+bool ok( b2JointId id ) { return b2Joint_IsValid( id ) || fail( e_joint ); }
+bool ok( b2ChainId id ) { return b2Chain_IsValid( id ) || fail( e_chain ); }
+bool ok( b2ContactId id ) { return b2Contact_IsValid( id ) || fail( e_contact ); }
+// Box2D asserts on a number that is not finite where it needs one; here it is an argument error.
+bool ok( float value ) { return !std::isnan( value ) || fail( e_argument ); }
+bool ok( b2Vec2 value ) { return b2IsValidVec2( value ) || fail( e_argument ); }
+bool ok( b2AABB value ) { return b2IsValidAABB( value ) || fail( e_argument ); }
+bool ok( b2Transform value ) { return b2IsValidTransform( value ) || fail( e_argument ); }
+template <typename T> bool ok( const T& ) { return true; }
+
+// Box2D asserts on a segment shorter than its linear slop.
+bool apart( b2Vec2 a, b2Vec2 b )
+{
+	return ( b2IsValidVec2( a ) && b2IsValidVec2( b ) && b2DistanceSquared( a, b ) > B2_LINEAR_SLOP * B2_LINEAR_SLOP ) || fail( e_argument );
+}
+
+// Box2D asserts on limits that are not in order, or not numbers.
+bool ordered( float lower, float upper )
+{
+	return lower <= upper || fail( e_argument );
+}
+
+// A Box2D function behind those checks: `CHECKED( b2Body_GetPosition )`.
+template <auto Fn> struct Checked;
+template <typename R, typename... A, R ( *Fn )( A... )> struct Checked<Fn>
+{
+	static R call( A... a )
+	{
+		if ( !( ok( a ) && ... ) )
+			return R();
+		return Fn( a... );
+	}
+};
+#define CHECKED( fn ) &Checked<&fn>::call
+
+// The same for a function of one joint type, whose first argument is the joint.
+template <auto Fn, int Type> struct CheckedJoint;
+template <typename R, typename... A, R ( *Fn )( b2JointId, A... ), int Type> struct CheckedJoint<Fn, Type>
+{
+	static R call( b2JointId jointId, A... a )
+	{
+		if ( !ok( jointId ) )
+			return R();
+		if ( (int)b2Joint_GetType( jointId ) != Type )
+		{
+			fail( e_jointType );
+			return R();
+		}
+		return Fn( jointId, a... );
+	}
+};
+#define CHECKED_JOINT( type, fn ) &CheckedJoint<&fn, type>::call
+
 // ---- typed array transfer -------------------------------------------------------------------
 
 // Scratch reused by every batch call: the module is single-threaded and calls do not nest.
@@ -74,29 +380,55 @@ std::vector<float> g_floats2;
 std::vector<float> g_out;
 std::vector<int32_t> g_outInts;
 
+constexpr int kindOf( const int32_t* ) { return 0; }
+constexpr int kindOf( const float* ) { return 1; }
+
+// The length of an Int32Array (kind 0) or Float32Array (kind 1) argument; any other value is
+// an argument error and reads as empty.
+template <typename T> size_t lengthOf( const val& array )
+{
+	const int n = b2jsLength( array.as_handle(), kindOf( (const T*)nullptr ) );
+	if ( n < 0 )
+	{
+		fail( e_argument );
+		return 0;
+	}
+	return (size_t)n;
+}
+
+// An input array is copied into scratch memory: one longer than this is an argument error
+// (64 MiB; the limits allow no batch that needs more).
+constexpr size_t MAX_INPUT_LENGTH = 1u << 24;
+
 template <typename T> void readArray( const val& source, std::vector<T>& into )
 {
-	const size_t n = source["length"].as<size_t>();
+	size_t n = lengthOf<T>( source );
+	if ( n > MAX_INPUT_LENGTH )
+	{
+		fail( e_argument );
+		n = 0;
+	}
 	into.resize( n );
-	if ( n > 0 )
-		val( typed_memory_view( n, into.data() ) ).call<void>( "set", source );
+	if ( n > 0 && b2jsCopyIn( source.as_handle(), into.data(), (int)n, kindOf( into.data() ) ) < 0 )
+	{
+		fail( e_argument );
+		into.clear();
+	}
 }
 
 template <typename T> void writeArray( val& out, const T* data, size_t n )
 {
-	if ( n > 0 )
-		out.call<void>( "set", val( typed_memory_view( n, data ) ) );
-}
-
-size_t lengthOf( const val& array )
-{
-	return array["length"].as<size_t>();
+	if ( n > 0 && b2jsCopyOut( out.as_handle(), data, (int)n, kindOf( data ) ) < 0 )
+		fail( e_argument );
 }
 
 size_t idCount( const std::vector<int32_t>& ids )
 {
 	if ( ids.size() % 3 != 0 )
-		b2jsThrowRangeError( e_idsLength );
+	{
+		fail( e_idsLength );
+		return 0;
+	}
 	return ids.size() / 3;
 }
 
@@ -136,6 +468,11 @@ b2WorldDef fixWorldDef( b2WorldDef d )
 	return d;
 }
 
+bool isBodyType( int type )
+{
+	return ( b2_staticBody <= type && type <= b2_dynamicBody ) || fail( e_argument );
+}
+
 b2BodyDef fixBodyDef( b2BodyDef d )
 {
 	d.name = nullptr;
@@ -158,6 +495,36 @@ template <typename Def> Def fixJointDef( Def d, int cookie )
 	return d;
 }
 
+// ---- argument checks -------------------------------------------------------------------------
+
+bool isHull( const b2Hull& hull )
+{
+	return ( 3 <= hull.count && hull.count <= B2_MAX_POLYGON_VERTICES && b2ValidateHull( &hull ) ) || fail( e_argument );
+}
+
+bool isProxy( const b2ShapeProxy& proxy )
+{
+	return ( 1 <= proxy.count && proxy.count <= B2_MAX_POLYGON_VERTICES && b2IsValidFloat( proxy.radius ) && proxy.radius >= 0.0f ) ||
+		   fail( e_argument );
+}
+
+bool isPolygon( const b2Polygon& polygon )
+{
+	return ( 1 <= polygon.count && polygon.count <= B2_MAX_POLYGON_VERTICES && b2IsValidFloat( polygon.radius ) &&
+			 polygon.radius >= 0.0f ) ||
+		   fail( e_argument );
+}
+
+bool isRay( const b2RayCastInput& input )
+{
+	return b2IsValidRay( &input ) || fail( e_argument );
+}
+
+bool isLength( float value )
+{
+	return ( b2IsValidFloat( value ) && value > 0.0f ) || fail( e_argument );
+}
+
 // ---- geometry value fields: fixed-size C arrays as JS arrays of [x, y] ------------------------
 
 val vecArray( const b2Vec2* points, int count )
@@ -168,12 +535,11 @@ val vecArray( const b2Vec2* points, int count )
 	return array;
 }
 
+// Reads at most capacity [x, y] pairs; a value that is not such a list is an argument error.
 int readVecArray( const val& source, b2Vec2* into, int capacity )
 {
-	const int n = std::min( (int)lengthOf( source ), capacity );
-	for ( int i = 0; i < n; ++i )
-		into[i] = source[i].as<b2Vec2>();
-	return n;
+	const int n = b2jsReadPoints( source.as_handle(), &into[0].x, capacity );
+	return n < 0 ? failed( e_argument ) : n;
 }
 
 val polygonVertices( const b2Polygon& p ) { return vecArray( p.vertices, p.count ); }
@@ -192,12 +558,8 @@ val manifoldPoints( const b2Manifold& m )
 		array.call<void>( "push", val( m.points[i] ) );
 	return array;
 }
-void setManifoldPoints( b2Manifold& m, val v )
-{
-	const int n = std::min( (int)lengthOf( v ), 2 );
-	for ( int i = 0; i < n; ++i )
-		m.points[i] = v[i].as<b2ManifoldPoint>();
-}
+// A manifold is only ever read from Box2D; one passed in keeps no points.
+void setManifoldPoints( b2Manifold&, val ) {}
 
 val counterColors( const b2Counters& c )
 {
@@ -237,21 +599,52 @@ ChainDefJs defaultChainDef()
 	return js;
 }
 
+// Box2D wants at least four points, and one material or one per point. src/facade.js checks
+// that each material is a whole b2SurfaceMaterial before the call, so the conversion here
+// cannot throw.
 b2ChainId createChain( b2BodyId bodyId, ChainDefJs js )
 {
-	std::vector<b2Vec2> points( lengthOf( js.points ) );
-	for ( size_t i = 0; i < points.size(); ++i )
-		points[i] = js.points[i].as<b2Vec2>();
-	std::vector<b2SurfaceMaterial> materials( lengthOf( js.materials ) );
-	for ( size_t i = 0; i < materials.size(); ++i )
+	if ( !ok( bodyId ) )
+		return b2ChainId{};
+	const int pointCount = b2jsArrayLength( js.points.as_handle() );
+	const int materialCount = b2jsArrayLength( js.materials.as_handle() );
+	const int segmentCount = js.isLoop ? pointCount : pointCount - 1;
+	if ( pointCount < ( js.isLoop ? 3 : 2 ) || ( materialCount != 1 && materialCount != segmentCount ) )
+	{
+		fail( e_argument );
+		return b2ChainId{};
+	}
+	if ( !room( k_shapes, segmentCount ) )
+		return b2ChainId{};
+	std::vector<b2Vec2> points( (size_t)pointCount );
+	if ( b2jsReadPoints( js.points.as_handle(), &points[0].x, pointCount ) != pointCount )
+	{
+		fail( e_argument );
+		return b2ChainId{};
+	}
+	// Box2D asserts on neighbouring points closer than its linear slop.
+	for ( int i = js.isLoop ? 0 : 1; i < pointCount; ++i )
+	{
+		const b2Vec2 before = points[(size_t)( i == 0 ? pointCount - 1 : i - 1 )];
+		if ( !b2IsValidVec2( points[(size_t)i] ) || b2DistanceSquared( before, points[(size_t)i] ) <= B2_LINEAR_SLOP * B2_LINEAR_SLOP )
+		{
+			fail( e_argument );
+			return b2ChainId{};
+		}
+	}
+	// An open chain needs its two ghost points, apart from its ends.
+	if ( !js.isLoop && ( !apart( js.ghost1, points[0] ) || !apart( points[(size_t)pointCount - 1], js.ghost2 ) ) )
+		return b2ChainId{};
+	std::vector<b2SurfaceMaterial> materials( (size_t)materialCount );
+	for ( int i = 0; i < materialCount; ++i )
 		materials[i] = js.materials[i].as<b2SurfaceMaterial>();
 	b2ChainDef d = b2DefaultChainDef();
 	d.points = points.data();
-	d.pointCount = (int)points.size();
+	d.pointCount = pointCount;
 	d.ghost1 = js.ghost1;
 	d.ghost2 = js.ghost2;
-	d.materials = materials.empty() ? d.materials : materials.data();
-	d.materialCount = materials.empty() ? d.materialCount : (int)materials.size();
+	d.materials = materials.data();
+	d.materialCount = materialCount;
 	d.filter = js.filter;
 	d.isLoop = js.isLoop;
 	d.enableSensorEvents = js.enableSensorEvents;
@@ -262,6 +655,8 @@ b2ChainId createChain( b2BodyId bodyId, ChainDefJs js )
 
 val worldGetContactTuning( b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return val::array();
 	float hertz, dampingRatio, pushSpeed;
 	b2World_GetContactTuning( worldId, &hertz, &dampingRatio, &pushSpeed );
 	val out = val::array();
@@ -273,6 +668,8 @@ val worldGetContactTuning( b2WorldId worldId )
 
 val jointGetConstraintTuning( b2JointId jointId )
 {
+	if ( !ok( jointId ) )
+		return val::array();
 	float hertz, dampingRatio;
 	b2Joint_GetConstraintTuning( jointId, &hertz, &dampingRatio );
 	val out = val::array();
@@ -283,6 +680,13 @@ val jointGetConstraintTuning( b2JointId jointId )
 
 val distanceJointGetSpringForceRange( b2JointId jointId )
 {
+	if ( !ok( jointId ) )
+		return val::array();
+	if ( b2Joint_GetType( jointId ) != b2_distanceJoint )
+	{
+		fail( e_jointType );
+		return val::array();
+	}
 	float lower, upper;
 	b2DistanceJoint_GetSpringForceRange( jointId, &lower, &upper );
 	val out = val::array();
@@ -298,7 +702,7 @@ std::vector<b2JointId> g_jointIds;
 
 template <typename Id> int writeIds( val& out, const Id* ids, int total )
 {
-	const int fit = std::min( total, (int)( lengthOf( out ) / 3 ) );
+	const int fit = std::min( total, (int)( lengthOf<int32_t>( out ) / 3 ) );
 	g_outInts.resize( 3 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
 		putId( g_outInts.data() + 3 * i, ids[i] );
@@ -308,6 +712,8 @@ template <typename Id> int writeIds( val& out, const Id* ids, int total )
 
 int bodyGetShapes( val out, b2BodyId bodyId )
 {
+	if ( !ok( bodyId ) )
+		return 0;
 	g_shapeIds.resize( std::max( b2Body_GetShapeCount( bodyId ), 0 ) );
 	const int n = b2Body_GetShapes( bodyId, g_shapeIds.data(), (int)g_shapeIds.size() );
 	return writeIds( out, g_shapeIds.data(), n );
@@ -315,6 +721,8 @@ int bodyGetShapes( val out, b2BodyId bodyId )
 
 int bodyGetJoints( val out, b2BodyId bodyId )
 {
+	if ( !ok( bodyId ) )
+		return 0;
 	g_jointIds.resize( std::max( b2Body_GetJointCount( bodyId ), 0 ) );
 	const int n = b2Body_GetJoints( bodyId, g_jointIds.data(), (int)g_jointIds.size() );
 	return writeIds( out, g_jointIds.data(), n );
@@ -322,6 +730,8 @@ int bodyGetJoints( val out, b2BodyId bodyId )
 
 int chainGetSegments( val out, b2ChainId chainId )
 {
+	if ( !ok( chainId ) )
+		return 0;
 	g_shapeIds.resize( std::max( b2Chain_GetSegmentCount( chainId ), 0 ) );
 	const int n = b2Chain_GetSegments( chainId, g_shapeIds.data(), (int)g_shapeIds.size() );
 	return writeIds( out, g_shapeIds.data(), n );
@@ -329,6 +739,8 @@ int chainGetSegments( val out, b2ChainId chainId )
 
 int shapeGetSensorData( val out, b2ShapeId shapeId )
 {
+	if ( !ok( shapeId ) )
+		return 0;
 	g_shapeIds.resize( std::max( b2Shape_GetSensorCapacity( shapeId ), 0 ) );
 	const int n = b2Shape_GetSensorData( shapeId, g_shapeIds.data(), (int)g_shapeIds.size() );
 	return writeIds( out, g_shapeIds.data(), n );
@@ -346,8 +758,8 @@ std::vector<b2ContactData> g_contacts;
 
 int writeContacts( val& outIds, val& outValues, int total )
 {
-	const int fit = std::min( { total, (int)( lengthOf( outIds ) / CONTACT_ID_STRIDE ),
-								(int)( lengthOf( outValues ) / CONTACT_STRIDE ) } );
+	const int fit = std::min( { total, (int)( lengthOf<int32_t>( outIds ) / CONTACT_ID_STRIDE ),
+								(int)( lengthOf<float>( outValues ) / CONTACT_STRIDE ) } );
 	g_outInts.assign( (size_t)fit * CONTACT_ID_STRIDE, 0 );
 	g_out.assign( (size_t)fit * CONTACT_STRIDE, 0.0f );
 	for ( int i = 0; i < fit; ++i )
@@ -385,6 +797,8 @@ int writeContacts( val& outIds, val& outValues, int total )
 
 int bodyGetContactData( val outIds, val outValues, b2BodyId bodyId )
 {
+	if ( !ok( bodyId ) )
+		return 0;
 	g_contacts.resize( std::max( b2Body_GetContactCapacity( bodyId ), 0 ) );
 	const int n = b2Body_GetContactData( bodyId, g_contacts.data(), (int)g_contacts.size() );
 	return writeContacts( outIds, outValues, n );
@@ -392,6 +806,8 @@ int bodyGetContactData( val outIds, val outValues, b2BodyId bodyId )
 
 int shapeGetContactData( val outIds, val outValues, b2ShapeId shapeId )
 {
+	if ( !ok( shapeId ) )
+		return 0;
 	g_contacts.resize( std::max( b2Shape_GetContactCapacity( shapeId ), 0 ) );
 	const int n = b2Shape_GetContactData( shapeId, g_contacts.data(), (int)g_contacts.size() );
 	return writeContacts( outIds, outValues, n );
@@ -404,8 +820,8 @@ int bodyGetTransforms( val out, val ids )
 {
 	readArray( ids, g_ints );
 	const size_t n = idCount( g_ints );
-	if ( lengthOf( out ) < 4 * n )
-		b2jsThrowRangeError( e_outLength );
+	if ( lengthOf<float>( out ) < 4 * n )
+		return failed( e_outLength );
 	g_out.resize( 4 * n );
 	for ( size_t i = 0; i < n; ++i )
 	{
@@ -431,8 +847,8 @@ int bodyGetVelocities( val out, val ids )
 {
 	readArray( ids, g_ints );
 	const size_t n = idCount( g_ints );
-	if ( lengthOf( out ) < 3 * n )
-		b2jsThrowRangeError( e_outLength );
+	if ( lengthOf<float>( out ) < 3 * n )
+		return failed( e_outLength );
 	g_out.resize( 3 * n );
 	for ( size_t i = 0; i < n; ++i )
 	{
@@ -459,7 +875,7 @@ template <typename Apply> int forEachBody( const val& ids, const val& values, si
 	const size_t n = idCount( g_ints );
 	readArray( values, g_floats );
 	if ( g_floats.size() < stride * n )
-		b2jsThrowRangeError( e_valuesLength );
+		return failed( e_valuesLength );
 	for ( size_t i = 0; i < n; ++i )
 	{
 		const b2BodyId id = idAt<b2BodyId>( g_ints.data() + 3 * i );
@@ -536,11 +952,15 @@ int bodyApplyAngularImpulses( val ids, val values, bool wake )
 // One def, a transform per body (4 floats: px, py, c, s). Writes the new ids to outIds.
 int worldCreateBodies( val outIds, b2WorldId worldId, b2BodyDef def, val transforms )
 {
+	if ( !( ok( worldId ) && isBodyType( (int)def.type ) ) )
+		return 0;
 	b2BodyDef d = fixBodyDef( def );
 	readArray( transforms, g_floats );
 	const size_t n = g_floats.size() / 4;
-	if ( lengthOf( outIds ) < 3 * n )
-		b2jsThrowRangeError( e_outLength );
+	if ( !room( k_bodies, (int64_t)n ) )
+		return 0;
+	if ( lengthOf<int32_t>( outIds ) < 3 * n )
+		return failed( e_outLength );
 	g_outInts.resize( 3 * n );
 	for ( size_t i = 0; i < n; ++i )
 	{
@@ -598,8 +1018,10 @@ template <typename Make> int createShapes( val& outIds, const val& values, size_
 {
 	readArray( values, g_floats );
 	const size_t n = g_floats.size() / stride;
-	if ( lengthOf( outIds ) < 3 * n )
-		b2jsThrowRangeError( e_outLength );
+	if ( !room( k_shapes, (int64_t)n ) )
+		return 0;
+	if ( lengthOf<int32_t>( outIds ) < 3 * n )
+		return failed( e_outLength );
 	g_outInts.resize( 3 * n );
 	for ( size_t i = 0; i < n; ++i )
 		putId( g_outInts.data() + 3 * i, make( g_floats.data() + stride * i ) );
@@ -610,6 +1032,8 @@ template <typename Make> int createShapes( val& outIds, const val& values, size_
 // values: 3 per circle (center x, y, radius), in body space.
 int bodyCreateCircleShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val values )
 {
+	if ( !ok( bodyId ) )
+		return 0;
 	const b2ShapeDef d = fixShapeDef( def );
 	return createShapes( outIds, values, 3, [&]( const float* v ) {
 		const b2Circle c = { { v[0], v[1] }, v[2] };
@@ -620,6 +1044,8 @@ int bodyCreateCircleShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val val
 // values: 5 per capsule (center1 x, y, center2 x, y, radius).
 int bodyCreateCapsuleShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val values )
 {
+	if ( !ok( bodyId ) )
+		return 0;
 	const b2ShapeDef d = fixShapeDef( def );
 	return createShapes( outIds, values, 5, [&]( const float* v ) {
 		const b2Capsule c = { { v[0], v[1] }, { v[2], v[3] }, v[4] };
@@ -630,6 +1056,8 @@ int bodyCreateCapsuleShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val va
 // values: 4 per segment (point1 x, y, point2 x, y).
 int bodyCreateSegmentShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val values )
 {
+	if ( !ok( bodyId ) )
+		return 0;
 	const b2ShapeDef d = fixShapeDef( def );
 	return createShapes( outIds, values, 4, [&]( const float* v ) {
 		const b2Segment s = { { v[0], v[1] }, { v[2], v[3] } };
@@ -642,6 +1070,8 @@ int bodyCreateSegmentShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val va
 // points make no hull gets the null id (0, 0, 0).
 int bodyCreatePolygonShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val counts, val vertices, val radii )
 {
+	if ( !ok( bodyId ) )
+		return 0;
 	const b2ShapeDef d = fixShapeDef( def );
 	readArray( counts, g_ints2 );
 	readArray( vertices, g_floats );
@@ -651,9 +1081,11 @@ int bodyCreatePolygonShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val co
 	for ( int32_t c : g_ints2 )
 		total += (size_t)std::max( c, 0 );
 	if ( g_floats2.size() < n || g_floats.size() < 2 * total )
-		b2jsThrowRangeError( e_countsLength );
-	if ( lengthOf( outIds ) < 3 * n )
-		b2jsThrowRangeError( e_outLength );
+		return failed( e_countsLength );
+	if ( !room( k_shapes, (int64_t)n ) )
+		return 0;
+	if ( lengthOf<int32_t>( outIds ) < 3 * n )
+		return failed( e_outLength );
 	g_outInts.resize( 3 * n );
 	size_t at = 0;
 	b2Vec2 points[B2_MAX_POLYGON_VERTICES];
@@ -680,21 +1112,28 @@ int bodyCreatePolygonShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val co
 // ---- events -----------------------------------------------------------------------------------
 
 // out: 7 counts (contact begin, contact end, contact hit, sensor begin, sensor end, joint, body move).
-void worldGetEventCounts( val out, b2WorldId worldId )
+int worldGetEventCounts( val out, b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return 0;
 	const b2ContactEvents c = b2World_GetContactEvents( worldId );
 	const b2SensorEvents s = b2World_GetSensorEvents( worldId );
 	const b2JointEvents j = b2World_GetJointEvents( worldId );
 	const b2BodyEvents b = b2World_GetBodyEvents( worldId );
 	const int32_t counts[7] = { c.beginCount, c.endCount, c.hitCount, s.beginCount, s.endCount, j.count, b.moveCount };
+	if ( lengthOf<int32_t>( out ) < 7 )
+		return failed( e_outLength );
 	writeArray( out, counts, 7 );
+	return 7;
 }
 
 // out: 9 ints per event (shapeIdA, shapeIdB, contactId).
 int worldGetContactBeginEvents( val out, b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return 0;
 	const b2ContactEvents e = b2World_GetContactEvents( worldId );
-	const int fit = std::min( e.beginCount, (int)( lengthOf( out ) / 9 ) );
+	const int fit = std::min( e.beginCount, (int)( lengthOf<int32_t>( out ) / 9 ) );
 	g_outInts.resize( 9 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
 	{
@@ -710,8 +1149,10 @@ int worldGetContactBeginEvents( val out, b2WorldId worldId )
 // out: 9 ints per event (shapeIdA, shapeIdB, contactId). The shapes may already be destroyed.
 int worldGetContactEndEvents( val out, b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return 0;
 	const b2ContactEvents e = b2World_GetContactEvents( worldId );
-	const int fit = std::min( e.endCount, (int)( lengthOf( out ) / 9 ) );
+	const int fit = std::min( e.endCount, (int)( lengthOf<int32_t>( out ) / 9 ) );
 	g_outInts.resize( 9 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
 	{
@@ -728,8 +1169,10 @@ int worldGetContactEndEvents( val out, b2WorldId worldId )
 // (point x, y, normal x, y, approachSpeed).
 int worldGetContactHitEvents( val outIds, val outValues, b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return 0;
 	const b2ContactEvents e = b2World_GetContactEvents( worldId );
-	const int fit = std::min( { e.hitCount, (int)( lengthOf( outIds ) / 9 ), (int)( lengthOf( outValues ) / 5 ) } );
+	const int fit = std::min( { e.hitCount, (int)( lengthOf<int32_t>( outIds ) / 9 ), (int)( lengthOf<float>( outValues ) / 5 ) } );
 	g_outInts.resize( 9 * (size_t)fit );
 	g_out.resize( 5 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
@@ -754,8 +1197,10 @@ int worldGetContactHitEvents( val outIds, val outValues, b2WorldId worldId )
 // out: 6 ints per event (sensorShapeId, visitorShapeId).
 int worldGetSensorBeginEvents( val out, b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return 0;
 	const b2SensorEvents e = b2World_GetSensorEvents( worldId );
-	const int fit = std::min( e.beginCount, (int)( lengthOf( out ) / 6 ) );
+	const int fit = std::min( e.beginCount, (int)( lengthOf<int32_t>( out ) / 6 ) );
 	g_outInts.resize( 6 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
 	{
@@ -769,8 +1214,10 @@ int worldGetSensorBeginEvents( val out, b2WorldId worldId )
 // out: 6 ints per event (sensorShapeId, visitorShapeId). The shapes may already be destroyed.
 int worldGetSensorEndEvents( val out, b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return 0;
 	const b2SensorEvents e = b2World_GetSensorEvents( worldId );
-	const int fit = std::min( e.endCount, (int)( lengthOf( out ) / 6 ) );
+	const int fit = std::min( e.endCount, (int)( lengthOf<int32_t>( out ) / 6 ) );
 	g_outInts.resize( 6 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
 	{
@@ -784,8 +1231,10 @@ int worldGetSensorEndEvents( val out, b2WorldId worldId )
 // out: 3 ints per event (jointId): joints past their force or torque threshold.
 int worldGetJointEvents( val out, b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return 0;
 	const b2JointEvents e = b2World_GetJointEvents( worldId );
-	const int fit = std::min( e.count, (int)( lengthOf( out ) / 3 ) );
+	const int fit = std::min( e.count, (int)( lengthOf<int32_t>( out ) / 3 ) );
 	g_outInts.resize( 3 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
 		putId( g_outInts.data() + 3 * i, e.jointEvents[i].jointId );
@@ -797,8 +1246,10 @@ int worldGetJointEvents( val out, b2WorldId worldId )
 // Only bodies that moved in the last step.
 int worldGetBodyMoveEvents( val outIds, val outTransforms, b2WorldId worldId )
 {
+	if ( !ok( worldId ) )
+		return 0;
 	const b2BodyEvents e = b2World_GetBodyEvents( worldId );
-	const int fit = std::min( { e.moveCount, (int)( lengthOf( outIds ) / 4 ), (int)( lengthOf( outTransforms ) / 4 ) } );
+	const int fit = std::min( { e.moveCount, (int)( lengthOf<int32_t>( outIds ) / 4 ), (int)( lengthOf<float>( outTransforms ) / 4 ) } );
 	g_outInts.resize( 4 * (size_t)fit );
 	g_out.resize( 4 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
@@ -830,6 +1281,8 @@ bool collectShape( b2ShapeId shapeId, void* )
 
 int worldOverlapAABB( val out, b2WorldId worldId, b2AABB aabb, b2QueryFilter filter )
 {
+	if ( !ok( worldId ) || !ok( aabb ) )
+		return 0;
 	g_shapeIds.clear();
 	b2World_OverlapAABB( worldId, b2Vec2_zero, aabb, filter, collectShape, nullptr );
 	return writeIds( out, g_shapeIds.data(), (int)g_shapeIds.size() );
@@ -837,6 +1290,10 @@ int worldOverlapAABB( val out, b2WorldId worldId, b2AABB aabb, b2QueryFilter fil
 
 int worldOverlapShape( val out, b2WorldId worldId, b2ShapeProxy proxy, b2QueryFilter filter )
 {
+	if ( !isProxy( proxy ) )
+		return 0;
+	if ( !ok( worldId ) )
+		return 0;
 	g_shapeIds.clear();
 	b2World_OverlapShape( worldId, b2Vec2_zero, &proxy, filter, collectShape, nullptr );
 	return writeIds( out, g_shapeIds.data(), (int)g_shapeIds.size() );
@@ -870,7 +1327,7 @@ int writeHits( val& outIds, val& outValues )
 	std::stable_sort( g_hits.begin(), g_hits.end(),
 					  []( const CastHit& a, const CastHit& b ) { return a.fraction < b.fraction; } );
 	const int total = (int)g_hits.size();
-	const int fit = std::min( { total, (int)( lengthOf( outIds ) / 3 ), (int)( lengthOf( outValues ) / 5 ) } );
+	const int fit = std::min( { total, (int)( lengthOf<int32_t>( outIds ) / 3 ), (int)( lengthOf<float>( outValues ) / 5 ) } );
 	g_outInts.resize( 3 * (size_t)fit );
 	g_out.resize( 5 * (size_t)fit );
 	for ( int i = 0; i < fit; ++i )
@@ -891,6 +1348,8 @@ int writeHits( val& outIds, val& outValues )
 int worldCastRay( val outIds, val outValues, b2WorldId worldId, b2Vec2 origin, b2Vec2 translation,
 				  b2QueryFilter filter, bool closest )
 {
+	if ( !ok( worldId ) || !ok( origin ) || !ok( translation ) )
+		return 0;
 	g_hits.clear();
 	g_closest = closest;
 	b2World_CastRay( worldId, origin, translation, filter, collectHit, nullptr );
@@ -900,6 +1359,10 @@ int worldCastRay( val outIds, val outValues, b2WorldId worldId, b2Vec2 origin, b
 int worldCastShape( val outIds, val outValues, b2WorldId worldId, b2ShapeProxy proxy, b2Vec2 translation,
 					b2QueryFilter filter, bool closest )
 {
+	if ( !isProxy( proxy ) )
+		return 0;
+	if ( !ok( worldId ) || !ok( translation ) )
+		return 0;
 	g_hits.clear();
 	g_closest = closest;
 	b2World_CastShape( worldId, b2Vec2_zero, &proxy, translation, filter, collectHit, nullptr );
@@ -908,18 +1371,48 @@ int worldCastShape( val outIds, val outValues, b2WorldId worldId, b2ShapeProxy p
 
 float worldCastMover( b2WorldId worldId, b2Capsule mover, b2Vec2 translation, b2QueryFilter filter )
 {
+	if ( !ok( worldId ) || !ok( mover.center1 ) || !ok( mover.center2 ) || !ordered( 0.0f, mover.radius ) || !ok( translation ) )
+		return 1.0f;
 	return b2World_CastMover( worldId, b2Vec2_zero, &mover, translation, filter );
 }
 
 // ---- dynamic tree ---------------------------------------------------------------------------
-// b2DynamicTree is opaque, so JS holds this handle; free it with b2DestroyDynamicTree.
+// b2DynamicTree is opaque and has no id of its own: JS holds { index1, generation } into this
+// table, checked like Box2D's ids, and a proxy id is checked against the proxies its tree holds.
 
-struct DynamicTree
+struct TreeId
 {
-	b2DynamicTree* tree;
+	int32_t index1;
+	uint16_t generation;
 };
 
+struct Tree
+{
+	b2DynamicTree* tree = nullptr;
+	uint16_t generation = 0;
+	// By proxy id: whether the tree holds it.
+	std::vector<uint8_t> live;
+	int proxies = 0;
+};
+std::vector<Tree> g_trees;
 std::vector<int32_t> g_proxies;
+
+Tree* treeOf( TreeId id )
+{
+	if ( id.index1 >= 1 && (size_t)id.index1 <= g_trees.size() )
+	{
+		Tree& t = g_trees[(size_t)id.index1 - 1];
+		if ( t.tree != nullptr && t.generation == id.generation )
+			return &t;
+	}
+	fail( e_tree );
+	return nullptr;
+}
+
+bool hasProxy( const Tree& t, int proxyId )
+{
+	return ( 0 <= proxyId && (size_t)proxyId < t.live.size() && t.live[(size_t)proxyId] != 0 ) || fail( e_proxy );
+}
 
 bool collectProxy( int proxyId, uint64_t, void* )
 {
@@ -927,41 +1420,152 @@ bool collectProxy( int proxyId, uint64_t, void* )
 	return true;
 }
 
-DynamicTree* createDynamicTree( int proxyCapacity )
+TreeId createDynamicTree( int proxyCapacity )
 {
-	return new DynamicTree{ b2CreateDynamicTree( proxyCapacity ) };
+	if ( proxyCapacity < 0 || proxyCapacity > g_limits.proxies )
+	{
+		fail( e_argument );
+		return TreeId{};
+	}
+	if ( !room( k_trees, 1 ) )
+		return TreeId{};
+	size_t slot = 0;
+	while ( slot < g_trees.size() && g_trees[slot].tree != nullptr )
+		++slot;
+	if ( slot == g_trees.size() )
+		g_trees.emplace_back();
+	Tree& t = g_trees[slot];
+	t.tree = b2CreateDynamicTree( std::max( proxyCapacity, 16 ) );
+	g_treeCount++;
+	return TreeId{ (int32_t)slot + 1, t.generation };
 }
 
-void destroyDynamicTree( DynamicTree* t )
+void destroyDynamicTree( TreeId id )
 {
-	if ( !t )
+	Tree* t = treeOf( id );
+	if ( t == nullptr )
 		return;
 	b2DestroyDynamicTree( t->tree );
-	delete t;
+	g_proxyCount -= t->proxies;
+	g_treeCount--;
+	t->tree = nullptr;
+	t->generation++;
+	t->proxies = 0;
+	std::vector<uint8_t>().swap( t->live );
 }
 
-int createTreeProxy( DynamicTree* t, b2AABB aabb, uint64_t categoryBits, uint64_t userData )
+bool treeIsValid( TreeId id )
 {
-	return b2CreateTreeProxy( t->tree, aabb, categoryBits, userData );
+	return id.index1 >= 1 && (size_t)id.index1 <= g_trees.size() && g_trees[(size_t)id.index1 - 1].tree != nullptr &&
+		   g_trees[(size_t)id.index1 - 1].generation == id.generation;
 }
-void destroyTreeProxy( DynamicTree* t, int proxyId ) { b2DestroyTreeProxy( t->tree, proxyId ); }
-void treeMoveProxy( DynamicTree* t, int proxyId, b2AABB aabb ) { b2DynamicTree_MoveProxy( t->tree, proxyId, aabb ); }
-void treeSetCategoryBits( DynamicTree* t, int proxyId, uint64_t bits ) { b2DynamicTree_SetCategoryBits( t->tree, proxyId, bits ); }
-uint64_t treeGetCategoryBits( DynamicTree* t, int proxyId ) { return b2DynamicTree_GetCategoryBits( t->tree, proxyId ); }
-int treeGetHeight( DynamicTree* t ) { return b2DynamicTree_GetHeight( t->tree ); }
-float treeGetAreaRatio( DynamicTree* t ) { return b2DynamicTree_GetAreaRatio( t->tree ); }
-b2AABB treeGetRootBounds( DynamicTree* t ) { return b2DynamicTree_GetRootBounds( t->tree ); }
-int treeGetProxyCount( DynamicTree* t ) { return b2DynamicTree_GetProxyCount( t->tree ); }
-uint64_t treeGetUserData( DynamicTree* t, int proxyId ) { return b2DynamicTree_GetUserData( t->tree, proxyId ); }
-b2AABB treeGetProxyBounds( DynamicTree* t, int proxyId ) { return b2DynamicTree_GetProxyBounds( t->tree, proxyId ); }
+
+int createTreeProxy( TreeId id, b2AABB aabb, uint64_t categoryBits, uint64_t userData )
+{
+	Tree* t = treeOf( id );
+	if ( t == nullptr )
+		return -1;
+	if ( !b2IsValidAABB( aabb ) )
+	{
+		fail( e_argument );
+		return -1;
+	}
+	if ( !room( k_proxies, 1 ) )
+		return -1;
+	const int proxyId = b2CreateTreeProxy( t->tree, aabb, categoryBits, userData );
+	if ( (size_t)proxyId >= t->live.size() )
+		t->live.resize( (size_t)proxyId + 1, 0 );
+	t->live[(size_t)proxyId] = 1;
+	t->proxies++;
+	g_proxyCount++;
+	return proxyId;
+}
+
+void destroyTreeProxy( TreeId id, int proxyId )
+{
+	Tree* t = treeOf( id );
+	if ( t == nullptr || !hasProxy( *t, proxyId ) )
+		return;
+	b2DestroyTreeProxy( t->tree, proxyId );
+	t->live[(size_t)proxyId] = 0;
+	t->proxies--;
+	g_proxyCount--;
+}
+
+void treeMoveProxy( TreeId id, int proxyId, b2AABB aabb )
+{
+	Tree* t = treeOf( id );
+	if ( t == nullptr || !hasProxy( *t, proxyId ) )
+		return;
+	if ( !b2IsValidAABB( aabb ) )
+	{
+		fail( e_argument );
+		return;
+	}
+	b2DynamicTree_MoveProxy( t->tree, proxyId, aabb );
+}
+
+void treeSetCategoryBits( TreeId id, int proxyId, uint64_t bits )
+{
+	Tree* t = treeOf( id );
+	if ( t != nullptr && hasProxy( *t, proxyId ) )
+		b2DynamicTree_SetCategoryBits( t->tree, proxyId, bits );
+}
+
+uint64_t treeGetCategoryBits( TreeId id, int proxyId )
+{
+	Tree* t = treeOf( id );
+	return t != nullptr && hasProxy( *t, proxyId ) ? b2DynamicTree_GetCategoryBits( t->tree, proxyId ) : 0;
+}
+
+int treeGetHeight( TreeId id )
+{
+	Tree* t = treeOf( id );
+	return t != nullptr ? b2DynamicTree_GetHeight( t->tree ) : 0;
+}
+
+float treeGetAreaRatio( TreeId id )
+{
+	Tree* t = treeOf( id );
+	return t != nullptr ? b2DynamicTree_GetAreaRatio( t->tree ) : 0.0f;
+}
+
+b2AABB treeGetRootBounds( TreeId id )
+{
+	Tree* t = treeOf( id );
+	return t != nullptr ? b2DynamicTree_GetRootBounds( t->tree ) : b2AABB{};
+}
+
+int treeGetProxyCount( TreeId id )
+{
+	Tree* t = treeOf( id );
+	return t != nullptr ? t->proxies : 0;
+}
+
+uint64_t treeGetUserData( TreeId id, int proxyId )
+{
+	Tree* t = treeOf( id );
+	return t != nullptr && hasProxy( *t, proxyId ) ? b2DynamicTree_GetUserData( t->tree, proxyId ) : 0;
+}
+
+b2AABB treeGetProxyBounds( TreeId id, int proxyId )
+{
+	Tree* t = treeOf( id );
+	return t != nullptr && hasProxy( *t, proxyId ) ? b2DynamicTree_GetProxyBounds( t->tree, proxyId ) : b2AABB{};
+}
 
 // out: proxy ids overlapping aabb whose category bits match maskBits.
-int treeOverlapAABB( val out, DynamicTree* t, b2AABB aabb, uint64_t maskBits )
+int treeOverlapAABB( val out, TreeId id, b2AABB aabb, uint64_t maskBits )
 {
+	Tree* t = treeOf( id );
+	if ( t == nullptr )
+		return 0;
+	if ( !b2IsValidAABB( aabb ) )
+		return failed( e_argument );
 	g_proxies.clear();
 	b2DynamicTree_OverlapAABB( t->tree, aabb, maskBits, collectProxy, nullptr );
 	const int total = (int)g_proxies.size();
-	const int fit = std::min( total, (int)lengthOf( out ) );
+	const int fit = std::min( total, (int)lengthOf<int32_t>( out ) );
 	writeArray( out, g_proxies.data(), (size_t)fit );
 	return total;
 }
@@ -979,6 +1583,11 @@ b2ShapeProxy makeProxy( val points, float radius )
 {
 	b2Vec2 buffer[B2_MAX_POLYGON_VERTICES];
 	const int n = readVecArray( points, buffer, B2_MAX_POLYGON_VERTICES );
+	if ( n < 1 || !b2IsValidFloat( radius ) || radius < 0.0f )
+	{
+		fail( e_argument );
+		return b2ShapeProxy{};
+	}
 	return b2MakeProxy( buffer, n, radius );
 }
 
@@ -986,11 +1595,18 @@ b2ShapeProxy makeOffsetProxy( val points, float radius, b2Vec2 position, b2Rot r
 {
 	b2Vec2 buffer[B2_MAX_POLYGON_VERTICES];
 	const int n = readVecArray( points, buffer, B2_MAX_POLYGON_VERTICES );
+	if ( n < 1 || !b2IsValidFloat( radius ) || radius < 0.0f )
+	{
+		fail( e_argument );
+		return b2ShapeProxy{};
+	}
 	return b2MakeOffsetProxy( buffer, n, radius, position, rotation );
 }
 
 b2DistanceOutput computeShapeDistance( b2DistanceInput input )
 {
+	if ( !isProxy( input.proxyA ) || !isProxy( input.proxyB ) )
+		return b2DistanceOutput{};
 	b2SimplexCache cache = {};
 	return b2ComputeShapeDistance( &input, &cache, nullptr, 0 );
 }
@@ -1147,6 +1763,8 @@ bool applyShapeBuoyancy( b2ShapeId shapeId, const BuoyancyInput& input, b2Vec2 n
 // Returns how many shapes got buoyancy.
 int worldApplyBuoyancy( b2WorldId worldId, b2AABB aabb, BuoyancyInput input, float timeStep )
 {
+	if ( !ok( worldId ) || !ok( aabb ) )
+		return 0;
 	if ( timeStep <= 0.0f )
 		return 0;
 	const b2Vec2 normal = b2Normalize( input.surfaceNormal );
@@ -1162,6 +1780,8 @@ int worldApplyBuoyancy( b2WorldId worldId, b2AABB aabb, BuoyancyInput input, flo
 
 int bodyApplyBuoyancy( b2BodyId bodyId, BuoyancyInput input, float timeStep )
 {
+	if ( !ok( bodyId ) )
+		return 0;
 	if ( timeStep <= 0.0f )
 		return 0;
 	const b2Vec2 normal = b2Normalize( input.surfaceNormal );
@@ -1301,6 +1921,8 @@ void drawBounds( b2AABB aabb, b2HexColor color, void* )
 // Writes what fits into out and returns the floats the whole drawing takes.
 int worldDraw( val out, b2WorldId worldId, DrawOptions o )
 {
+	if ( !ok( worldId ) || !ok( o.drawingBounds ) )
+		return 0;
 	b2DebugDraw d = b2DefaultDebugDraw();
 	d.DrawPolygonFcn = drawPolygon;
 	d.DrawSolidPolygonFcn = drawSolidPolygon;
@@ -1333,21 +1955,327 @@ int worldDraw( val out, b2WorldId worldId, DrawOptions o )
 	d.context = nullptr;
 	g_draw.clear();
 	b2World_Draw( worldId, &d );
-	const size_t fit = std::min( g_draw.size(), lengthOf( out ) );
+	const size_t fit = std::min( g_draw.size(), lengthOf<float>( out ) );
 	writeArray( out, g_draw.data(), fit );
 	return (int)g_draw.size();
 }
 
 // ---- enum-typed entry points as numbers -------------------------------------------------------
 
-int bodyGetType( b2BodyId bodyId ) { return (int)b2Body_GetType( bodyId ); }
-void bodySetType( b2BodyId bodyId, int type ) { b2Body_SetType( bodyId, (b2BodyType)type ); }
-int shapeGetType( b2ShapeId shapeId ) { return (int)b2Shape_GetType( shapeId ); }
-int jointGetType( b2JointId jointId ) { return (int)b2Joint_GetType( jointId ); }
+int bodyGetType( b2BodyId bodyId )
+{
+	return ok( bodyId ) ? (int)b2Body_GetType( bodyId ) : 0;
+}
+
+void bodySetType( b2BodyId bodyId, int type )
+{
+	if ( ok( bodyId ) && isBodyType( type ) )
+		b2Body_SetType( bodyId, (b2BodyType)type );
+}
+
+int shapeGetType( b2ShapeId shapeId )
+{
+	return ok( shapeId ) ? (int)b2Shape_GetType( shapeId ) : 0;
+}
+
+int jointGetType( b2JointId jointId )
+{
+	return ok( jointId ) ? (int)b2Joint_GetType( jointId ) : 0;
+}
+
 int bodyDefGetType( const b2BodyDef& d ) { return (int)d.type; }
 void bodyDefSetType( b2BodyDef& d, int type ) { d.type = (b2BodyType)type; }
 
+// ---- validity, without an error ---------------------------------------------------------------
+
+bool worldIsValid( b2WorldId id ) { return b2World_IsValid( id ); }
+bool bodyIsValid( b2BodyId id ) { return b2Body_IsValid( id ); }
+bool shapeIsValid( b2ShapeId id ) { return b2Shape_IsValid( id ); }
+bool jointIsValid( b2JointId id ) { return b2Joint_IsValid( id ); }
+bool chainIsValid( b2ChainId id ) { return b2Chain_IsValid( id ); }
+bool contactIsValid( b2ContactId id ) { return b2Contact_IsValid( id ); }
+
+// ---- worlds -----------------------------------------------------------------------------------
+
+b2WorldId createWorld( b2WorldDef def )
+{
+	if ( !room( k_worlds, 1 ) )
+		return b2_nullWorldId;
+	const b2WorldDef d = fixWorldDef( def );
+	const b2WorldId id = b2CreateWorld( &d );
+	if ( !b2World_IsValid( id ) )
+	{
+		// Box2D named the definition's fault (e_box2d), or it holds B2_MAX_WORLDS already.
+		fail( e_worldCapacity );
+		return b2_nullWorldId;
+	}
+	g_worlds.push_back( id );
+	return id;
+}
+
+void destroyWorld( b2WorldId id )
+{
+	if ( !ok( id ) )
+		return;
+	b2DestroyWorld( id );
+	g_worlds.erase( std::remove_if( g_worlds.begin(), g_worlds.end(), [id]( b2WorldId w ) { return w.index1 == id.index1; } ),
+					g_worlds.end() );
+}
+
+// A step is refused when its time step is not a finite, non-negative number, or its sub-step
+// count is outside 1..MAX_SUB_STEPS: a huge count would hold the thread for good.
+constexpr int MAX_SUB_STEPS = 64;
+void worldStep( b2WorldId id, float timeStep, int subStepCount )
+{
+	if ( !ok( id ) )
+		return;
+	if ( !b2IsValidFloat( timeStep ) || timeStep < 0.0f || subStepCount < 1 || subStepCount > MAX_SUB_STEPS )
+	{
+		fail( e_argument );
+		return;
+	}
+	b2World_Step( id, timeStep, subStepCount );
+}
+
+void worldExplode( b2WorldId id, b2ExplosionDef def )
+{
+	if ( ok( id ) )
+		b2World_Explode( id, &def );
+}
+
+// ---- bodies and shapes ------------------------------------------------------------------------
+
+b2BodyId createBody( b2WorldId worldId, b2BodyDef def )
+{
+	if ( !ok( worldId ) || !isBodyType( (int)def.type ) || !room( k_bodies, 1 ) )
+		return b2_nullBodyId;
+	const b2BodyDef d = fixBodyDef( def );
+	return b2CreateBody( worldId, &d );
+}
+
+bool ok( const b2Polygon& polygon ) { return isPolygon( polygon ); }
+
+bool ok( const b2Segment& segment ) { return apart( segment.point1, segment.point2 ); }
+bool ok( const b2ChainSegment& chainSegment ) { return apart( chainSegment.segment.point1, chainSegment.segment.point2 ); }
+
+// A segment that a chain owns goes with its chain (b2DestroyChain), not alone.
+void destroyShape( b2ShapeId shapeId, bool updateBodyMass )
+{
+	if ( !ok( shapeId ) )
+		return;
+	if ( b2Shape_GetType( shapeId ) == b2_chainSegmentShape && b2Chain_IsValid( b2Shape_GetParentChain( shapeId ) ) )
+	{
+		fail( e_argument );
+		return;
+	}
+	b2DestroyShape( shapeId, updateBodyMass );
+}
+
+template <typename Geometry, b2ShapeId ( *Create )( b2BodyId, const b2ShapeDef*, const Geometry* )> struct CreateShape
+{
+	static b2ShapeId call( b2BodyId bodyId, b2ShapeDef def, Geometry geometry )
+	{
+		if ( !ok( bodyId ) || !ok( geometry ) || !room( k_shapes, 1 ) )
+			return b2_nullShapeId;
+		const b2ShapeDef d = fixShapeDef( def );
+		return Create( bodyId, &d, &geometry );
+	}
+};
+
+template <typename Geometry, void ( *Set )( b2ShapeId, const Geometry* )> struct SetShape
+{
+	static void call( b2ShapeId shapeId, Geometry geometry )
+	{
+		if ( ok( shapeId ) && ok( geometry ) )
+			Set( shapeId, &geometry );
+	}
+};
+
+// A shape's geometry is read as the type the shape has; asking for another is an error.
+template <typename Geometry, Geometry ( *Get )( b2ShapeId ), int Type> struct GetShape
+{
+	static Geometry call( b2ShapeId shapeId )
+	{
+		if ( !ok( shapeId ) )
+			return Geometry{};
+		if ( (int)b2Shape_GetType( shapeId ) != Type )
+		{
+			fail( e_shapeType );
+			return Geometry{};
+		}
+		return Get( shapeId );
+	}
+};
+
+void shapeSetSurfaceMaterial( b2ShapeId shapeId, b2SurfaceMaterial material )
+{
+	if ( ok( shapeId ) )
+		b2Shape_SetSurfaceMaterial( shapeId, &material );
+}
+
+// ---- chains -----------------------------------------------------------------------------------
+
+bool hasSegment( b2ChainId chainId, int index )
+{
+	return ( 0 <= index && index < b2Chain_GetSegmentCount( chainId ) ) || fail( e_argument );
+}
+
+b2SurfaceMaterial chainGetSurfaceMaterial( b2ChainId chainId, int segmentIndex )
+{
+	if ( !ok( chainId ) || !hasSegment( chainId, segmentIndex ) )
+		return b2SurfaceMaterial{};
+	return b2Chain_GetSurfaceMaterial( chainId, segmentIndex );
+}
+
+void chainSetSurfaceMaterial( b2ChainId chainId, b2SurfaceMaterial material, int segmentIndex )
+{
+	if ( ok( chainId ) && hasSegment( chainId, segmentIndex ) )
+		b2Chain_SetSurfaceMaterial( chainId, &material, segmentIndex );
+}
+
+void chainSetAllSurfaceMaterials( b2ChainId chainId, b2SurfaceMaterial material )
+{
+	if ( ok( chainId ) )
+		b2Chain_SetAllSurfaceMaterials( chainId, &material );
+}
+
+// ---- joints -----------------------------------------------------------------------------------
+
+template <typename Def> bool okDef( const Def& ) { return true; }
+bool okDef( const b2DistanceJointDef& d ) { return ordered( d.lowerSpringForce, d.upperSpringForce ); }
+bool okDef( const b2PrismaticJointDef& d ) { return ordered( d.lowerTranslation, d.upperTranslation ); }
+bool okDef( const b2RevoluteJointDef& d ) { return ordered( d.lowerAngle, d.upperAngle ); }
+bool okDef( const b2WheelJointDef& d ) { return ordered( d.lowerTranslation, d.upperTranslation ); }
+
+// A joint joins two different bodies of the world it is made in.
+template <typename Def, b2JointId ( *Create )( b2WorldId, const Def* ), Def ( *Default )()> struct CreateJoint
+{
+	static b2JointId call( b2WorldId worldId, Def def )
+	{
+		const b2BodyId a = def.base.bodyIdA;
+		const b2BodyId b = def.base.bodyIdB;
+		if ( !ok( worldId ) || !ok( a ) || !ok( b ) )
+			return b2_nullJointId;
+		if ( a.world0 != worldId.index1 - 1 || b.world0 != worldId.index1 - 1 )
+		{
+			fail( e_sameWorld );
+			return b2_nullJointId;
+		}
+		if ( a.index1 == b.index1 )
+		{
+			fail( e_argument );
+			return b2_nullJointId;
+		}
+		if ( !ok( def.base.localFrameA ) || !ok( def.base.localFrameB ) || !ordered( 0.0f, def.base.forceThreshold ) ||
+			 !ordered( 0.0f, def.base.torqueThreshold ) || !okDef( def ) || !room( k_joints, 1 ) )
+			return b2_nullJointId;
+		const Def d = fixJointDef( def, Default().internalValue );
+		return Create( worldId, &d );
+	}
+};
+
+// ---- boxes ------------------------------------------------------------------------------------
+// Box2D asserts on a half extent that is not a positive number; here it is an argument error.
+
+b2Polygon makeSquare( float halfWidth )
+{
+	return isLength( halfWidth ) ? b2MakeSquare( halfWidth ) : b2Polygon{};
+}
+
+b2Polygon makeBox( float halfWidth, float halfHeight )
+{
+	return isLength( halfWidth ) && isLength( halfHeight ) ? b2MakeBox( halfWidth, halfHeight ) : b2Polygon{};
+}
+
+bool isRadius( float radius )
+{
+	return ( b2IsValidFloat( radius ) && radius >= 0.0f ) || fail( e_argument );
+}
+
+b2Polygon makeRoundedBox( float halfWidth, float halfHeight, float radius )
+{
+	return isLength( halfWidth ) && isLength( halfHeight ) && isRadius( radius ) ? b2MakeRoundedBox( halfWidth, halfHeight, radius )
+																				  : b2Polygon{};
+}
+
+b2Polygon makeOffsetBox( float halfWidth, float halfHeight, b2Vec2 center, b2Rot rotation )
+{
+	return isLength( halfWidth ) && isLength( halfHeight ) ? b2MakeOffsetBox( halfWidth, halfHeight, center, rotation ) : b2Polygon{};
+}
+
+b2Polygon makeOffsetRoundedBox( float halfWidth, float halfHeight, b2Vec2 center, b2Rot rotation, float radius )
+{
+	return isLength( halfWidth ) && isLength( halfHeight ) && isRadius( radius )
+			   ? b2MakeOffsetRoundedBox( halfWidth, halfHeight, center, rotation, radius )
+			   : b2Polygon{};
+}
+
+// ---- scratch ----------------------------------------------------------------------------------
+
+// A batch may leave a scratch vector large; one above this many bytes is freed after the call.
+constexpr size_t SCRATCH_KEPT_BYTES = 256 * 1024;
+
+template <typename T> void trim( std::vector<T>& scratch )
+{
+	if ( scratch.capacity() * sizeof( T ) > SCRATCH_KEPT_BYTES )
+		std::vector<T>().swap( scratch );
+}
+
+void trimScratch()
+{
+	trim( g_ints );
+	trim( g_ints2 );
+	trim( g_floats );
+	trim( g_floats2 );
+	trim( g_out );
+	trim( g_outInts );
+	trim( g_shapeIds );
+	trim( g_jointIds );
+	trim( g_contacts );
+	trim( g_hits );
+	trim( g_proxies );
+	trim( g_draw );
+}
+
+// A batch entry point, which trims the scratch it used: `BATCH( bodyGetTransforms )`.
+template <auto Fn> struct Batch;
+template <typename R, typename... A, R ( *Fn )( A... )> struct Batch<Fn>
+{
+	static R call( A... a )
+	{
+		const R result = Fn( a... );
+		trimScratch();
+		return result;
+	}
+};
+#define BATCH( fn ) &Batch<&fn>::call
+
 } // namespace
+
+// For src/facade.js, which keeps them off the public module.
+extern "C"
+{
+EMSCRIPTEN_KEEPALIVE State* b2js_state( void )
+{
+	return &g_state;
+}
+
+EMSCRIPTEN_KEEPALIVE void b2js_set_limits( int worlds, int bodies, int shapes, int joints, int trees, int proxies )
+{
+	g_limits = Limits{ worlds, bodies, shapes, joints, trees, proxies };
+}
+
+EMSCRIPTEN_KEEPALIVE int b2js_limit( int kind )
+{
+	const int32_t limits[] = { g_limits.worlds, g_limits.bodies, g_limits.shapes, g_limits.joints, g_limits.trees, g_limits.proxies };
+	return 0 <= kind && kind <= k_proxies ? limits[kind] : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int b2js_count( int kind )
+{
+	return 0 <= kind && kind <= k_proxies ? countOf( kind ) : 0;
+}
+}
 
 EMSCRIPTEN_BINDINGS( box2d )
 {
@@ -1754,20 +2682,46 @@ EMSCRIPTEN_BINDINGS( box2d )
 		.field( "drawChainNormals", &DrawOptions::drawChainNormals )
 		.field( "drawAnchorA", &DrawOptions::drawAnchorA );
 
-	class_<DynamicTree>( "b2DynamicTree" );
+	value_object<TreeId>( "b2DynamicTree" ).field( "index1", &TreeId::index1 ).field( "generation", &TreeId::generation );
 
-	// ---- functions bound as they are ------------------------------------------------------
+	// ---- Box2D's functions, behind the id checks -----------------------------------------
+	// World
+	function( "b2World_GetBounds(worldId)", CHECKED( b2World_GetBounds ) );
+	function( "b2World_CastRayClosest(worldId, origin, translation, filter)", CHECKED( b2World_CastRayClosest ) );
+	function( "b2World_EnableSleeping(worldId, flag)", CHECKED( b2World_EnableSleeping ) );
+	function( "b2World_IsSleepingEnabled(worldId)", CHECKED( b2World_IsSleepingEnabled ) );
+	function( "b2World_EnableContinuous(worldId, flag)", CHECKED( b2World_EnableContinuous ) );
+	function( "b2World_IsContinuousEnabled(worldId)", CHECKED( b2World_IsContinuousEnabled ) );
+	function( "b2World_SetRestitutionThreshold(worldId, value)", CHECKED( b2World_SetRestitutionThreshold ) );
+	function( "b2World_GetRestitutionThreshold(worldId)", CHECKED( b2World_GetRestitutionThreshold ) );
+	function( "b2World_SetRestitutionIterations(worldId, iterations)", CHECKED( b2World_SetRestitutionIterations ) );
+	function( "b2World_GetRestitutionIterations(worldId)", CHECKED( b2World_GetRestitutionIterations ) );
+	function( "b2World_EnableRestitutionPropagation(worldId, flag)", CHECKED( b2World_EnableRestitutionPropagation ) );
+	function( "b2World_IsRestitutionPropagationEnabled(worldId)", CHECKED( b2World_IsRestitutionPropagationEnabled ) );
+	function( "b2World_SetHitEventThreshold(worldId, value)", CHECKED( b2World_SetHitEventThreshold ) );
+	function( "b2World_GetHitEventThreshold(worldId)", CHECKED( b2World_GetHitEventThreshold ) );
+	function( "b2World_SetGravity(worldId, gravity)", CHECKED( b2World_SetGravity ) );
+	function( "b2World_GetGravity(worldId)", CHECKED( b2World_GetGravity ) );
+	function( "b2World_SetContactTuning(worldId, hertz, dampingRatio, pushSpeed)", CHECKED( b2World_SetContactTuning ) );
+	function( "b2World_SetContactRecycleDistance(worldId, recycleDistance)", CHECKED( b2World_SetContactRecycleDistance ) );
+	function( "b2World_GetContactRecycleDistance(worldId)", CHECKED( b2World_GetContactRecycleDistance ) );
+	function( "b2World_SetMaxLinearSpeed(worldId, maximumLinearSpeed)", CHECKED( b2World_SetMaxLinearSpeed ) );
+	function( "b2World_GetMaxLinearSpeed(worldId)", CHECKED( b2World_GetMaxLinearSpeed ) );
+	function( "b2World_EnableWarmStarting(worldId, flag)", CHECKED( b2World_EnableWarmStarting ) );
+	function( "b2World_IsWarmStartingEnabled(worldId)", CHECKED( b2World_IsWarmStartingEnabled ) );
+	function( "b2World_EnableSSE2Fallback(worldId, flag)", CHECKED( b2World_EnableSSE2Fallback ) );
+	function( "b2World_GetAwakeBodyCount(worldId)", CHECKED( b2World_GetAwakeBodyCount ) );
+	function( "b2World_GetProfile(worldId)", CHECKED( b2World_GetProfile ) );
+	function( "b2World_GetCounters(worldId)", CHECKED( b2World_GetCounters ) );
+	function( "b2World_GetWorkerCount(worldId)", CHECKED( b2World_GetWorkerCount ) );
+	function( "b2World_RebuildStaticTree(worldId)", CHECKED( b2World_RebuildStaticTree ) );
+	function( "b2World_GetStateHash(worldId)", CHECKED( b2World_GetStateHash ) );
+
 	// misc
-	function( "b2DestroyWorld(worldId)", &b2DestroyWorld );
-	function( "b2DestroyBody(bodyId)", &b2DestroyBody );
-	function( "b2DestroyShape(shapeId, updateBodyMass)", &b2DestroyShape );
-	function( "b2DestroyChain(chainId)", &b2DestroyChain );
-	function( "b2DestroyJoint(jointId)", &b2DestroyJoint );
-	function( "b2MakeSquare(halfWidth)", &b2MakeSquare );
-	function( "b2MakeBox(halfWidth, halfHeight)", &b2MakeBox );
-	function( "b2MakeRoundedBox(halfWidth, halfHeight, radius)", &b2MakeRoundedBox );
-	function( "b2MakeOffsetBox(halfWidth, halfHeight, center, rotation)", &b2MakeOffsetBox );
-	function( "b2MakeOffsetRoundedBox(halfWidth, halfHeight, center, rotation, radius)", &b2MakeOffsetRoundedBox );
+	function( "b2DestroyBody(bodyId)", CHECKED( b2DestroyBody ) );
+	function( "b2DestroyShape(shapeId, updateBodyMass)", &destroyShape );
+	function( "b2DestroyChain(chainId)", CHECKED( b2DestroyChain ) );
+	function( "b2DestroyJoint(jointId)", CHECKED( b2DestroyJoint ) );
 	function( "b2ComputeSegmentDistance(p1, q1, p2, q2)", &b2ComputeSegmentDistance );
 	function( "b2IsValidFloat(a)", &b2IsValidFloat );
 	function( "b2IsValidVec2(v)", &b2IsValidVec2 );
@@ -1789,321 +2743,284 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2IsDoublePrecision()", &b2IsDoublePrecision );
 	function( "b2IsAVX2Available()", &b2IsAVX2Available );
 
-	// World
-	function( "b2World_IsValid(id)", &b2World_IsValid );
-	function( "b2World_Step(worldId, timeStep, subStepCount)", &b2World_Step );
-	function( "b2World_GetBounds(worldId)", &b2World_GetBounds );
-	function( "b2World_CastRayClosest(worldId, origin, translation, filter)", &b2World_CastRayClosest );
-	function( "b2World_EnableSleeping(worldId, flag)", &b2World_EnableSleeping );
-	function( "b2World_IsSleepingEnabled(worldId)", &b2World_IsSleepingEnabled );
-	function( "b2World_EnableContinuous(worldId, flag)", &b2World_EnableContinuous );
-	function( "b2World_IsContinuousEnabled(worldId)", &b2World_IsContinuousEnabled );
-	function( "b2World_SetRestitutionThreshold(worldId, value)", &b2World_SetRestitutionThreshold );
-	function( "b2World_GetRestitutionThreshold(worldId)", &b2World_GetRestitutionThreshold );
-	function( "b2World_SetRestitutionIterations(worldId, iterations)", &b2World_SetRestitutionIterations );
-	function( "b2World_GetRestitutionIterations(worldId)", &b2World_GetRestitutionIterations );
-	function( "b2World_EnableRestitutionPropagation(worldId, flag)", &b2World_EnableRestitutionPropagation );
-	function( "b2World_IsRestitutionPropagationEnabled(worldId)", &b2World_IsRestitutionPropagationEnabled );
-	function( "b2World_SetHitEventThreshold(worldId, value)", &b2World_SetHitEventThreshold );
-	function( "b2World_GetHitEventThreshold(worldId)", &b2World_GetHitEventThreshold );
-	function( "b2World_SetGravity(worldId, gravity)", &b2World_SetGravity );
-	function( "b2World_GetGravity(worldId)", &b2World_GetGravity );
-	function( "b2World_SetContactTuning(worldId, hertz, dampingRatio, pushSpeed)", &b2World_SetContactTuning );
-	function( "b2World_SetContactRecycleDistance(worldId, recycleDistance)", &b2World_SetContactRecycleDistance );
-	function( "b2World_GetContactRecycleDistance(worldId)", &b2World_GetContactRecycleDistance );
-	function( "b2World_SetMaxLinearSpeed(worldId, maximumLinearSpeed)", &b2World_SetMaxLinearSpeed );
-	function( "b2World_GetMaxLinearSpeed(worldId)", &b2World_GetMaxLinearSpeed );
-	function( "b2World_EnableWarmStarting(worldId, flag)", &b2World_EnableWarmStarting );
-	function( "b2World_IsWarmStartingEnabled(worldId)", &b2World_IsWarmStartingEnabled );
-	function( "b2World_EnableSSE2Fallback(worldId, flag)", &b2World_EnableSSE2Fallback );
-	function( "b2World_GetAwakeBodyCount(worldId)", &b2World_GetAwakeBodyCount );
-	function( "b2World_GetProfile(worldId)", &b2World_GetProfile );
-	function( "b2World_GetCounters(worldId)", &b2World_GetCounters );
-	function( "b2World_GetWorkerCount(worldId)", &b2World_GetWorkerCount );
-	function( "b2World_RebuildStaticTree(worldId)", &b2World_RebuildStaticTree );
-	function( "b2World_GetStateHash(worldId)", &b2World_GetStateHash );
-
 	// Body
-	function( "b2Body_IsValid(id)", &b2Body_IsValid );
-	function( "b2Body_GetPosition(bodyId)", &b2Body_GetPosition );
-	function( "b2Body_GetRotation(bodyId)", &b2Body_GetRotation );
-	function( "b2Body_GetTransform(bodyId)", &b2Body_GetTransform );
-	function( "b2Body_SetTransform(bodyId, position, rotation)", &b2Body_SetTransform );
-	function( "b2Body_GetLocalPoint(bodyId, worldPoint)", &b2Body_GetLocalPoint );
-	function( "b2Body_GetWorldPoint(bodyId, localPoint)", &b2Body_GetWorldPoint );
-	function( "b2Body_GetLocalVector(bodyId, worldVector)", &b2Body_GetLocalVector );
-	function( "b2Body_GetWorldVector(bodyId, localVector)", &b2Body_GetWorldVector );
-	function( "b2Body_GetLinearVelocity(bodyId)", &b2Body_GetLinearVelocity );
-	function( "b2Body_GetAngularVelocity(bodyId)", &b2Body_GetAngularVelocity );
-	function( "b2Body_SetLinearVelocity(bodyId, linearVelocity)", &b2Body_SetLinearVelocity );
-	function( "b2Body_SetAngularVelocity(bodyId, angularVelocity)", &b2Body_SetAngularVelocity );
-	function( "b2Body_SetTargetTransform(bodyId, target, timeStep, wake)", &b2Body_SetTargetTransform );
-	function( "b2Body_GetLocalPointVelocity(bodyId, localPoint)", &b2Body_GetLocalPointVelocity );
-	function( "b2Body_GetWorldPointVelocity(bodyId, worldPoint)", &b2Body_GetWorldPointVelocity );
-	function( "b2Body_ApplyForce(bodyId, force, point, wake)", &b2Body_ApplyForce );
-	function( "b2Body_ApplyForceToCenter(bodyId, force, wake)", &b2Body_ApplyForceToCenter );
-	function( "b2Body_ApplyTorque(bodyId, torque, wake)", &b2Body_ApplyTorque );
-	function( "b2Body_ClearForces(bodyId)", &b2Body_ClearForces );
-	function( "b2Body_ApplyLinearImpulse(bodyId, impulse, point, wake)", &b2Body_ApplyLinearImpulse );
-	function( "b2Body_ApplyLinearImpulseToCenter(bodyId, impulse, wake)", &b2Body_ApplyLinearImpulseToCenter );
-	function( "b2Body_ApplyAngularImpulse(bodyId, impulse, wake)", &b2Body_ApplyAngularImpulse );
-	function( "b2Body_GetMass(bodyId)", &b2Body_GetMass );
-	function( "b2Body_GetRotationalInertia(bodyId)", &b2Body_GetRotationalInertia );
-	function( "b2Body_GetLocalCenter(bodyId)", &b2Body_GetLocalCenter );
-	function( "b2Body_GetWorldCenter(bodyId)", &b2Body_GetWorldCenter );
-	function( "b2Body_SetMassData(bodyId, massData)", &b2Body_SetMassData );
-	function( "b2Body_GetMassData(bodyId)", &b2Body_GetMassData );
-	function( "b2Body_UpdateMassFromShapes(bodyId)", &b2Body_UpdateMassFromShapes );
-	function( "b2Body_SetLinearDamping(bodyId, linearDamping)", &b2Body_SetLinearDamping );
-	function( "b2Body_GetLinearDamping(bodyId)", &b2Body_GetLinearDamping );
-	function( "b2Body_SetAngularDamping(bodyId, angularDamping)", &b2Body_SetAngularDamping );
-	function( "b2Body_GetAngularDamping(bodyId)", &b2Body_GetAngularDamping );
-	function( "b2Body_SetGravityScale(bodyId, gravityScale)", &b2Body_SetGravityScale );
-	function( "b2Body_GetGravityScale(bodyId)", &b2Body_GetGravityScale );
-	function( "b2Body_IsAwake(bodyId)", &b2Body_IsAwake );
-	function( "b2Body_SetAwake(bodyId, awake)", &b2Body_SetAwake );
-	function( "b2Body_WakeTouching(bodyId)", &b2Body_WakeTouching );
-	function( "b2Body_EnableSleeping(bodyId, enableSleep)", &b2Body_EnableSleeping );
-	function( "b2Body_IsSleepingEnabled(bodyId)", &b2Body_IsSleepingEnabled );
-	function( "b2Body_SetSleepThreshold(bodyId, sleepThreshold)", &b2Body_SetSleepThreshold );
-	function( "b2Body_GetSleepThreshold(bodyId)", &b2Body_GetSleepThreshold );
-	function( "b2Body_SetSafetyFactor(bodyId, safetyFactor)", &b2Body_SetSafetyFactor );
-	function( "b2Body_GetSafetyFactor(bodyId)", &b2Body_GetSafetyFactor );
-	function( "b2Body_IsEnabled(bodyId)", &b2Body_IsEnabled );
-	function( "b2Body_Disable(bodyId)", &b2Body_Disable );
-	function( "b2Body_Enable(bodyId)", &b2Body_Enable );
-	function( "b2Body_SetBullet(bodyId, flag)", &b2Body_SetBullet );
-	function( "b2Body_IsBullet(bodyId)", &b2Body_IsBullet );
-	function( "b2Body_EnableContactRecycling(bodyId, flag)", &b2Body_EnableContactRecycling );
-	function( "b2Body_IsContactRecyclingEnabled(bodyId)", &b2Body_IsContactRecyclingEnabled );
-	function( "b2Body_EnableContactEvents(bodyId, flag)", &b2Body_EnableContactEvents );
-	function( "b2Body_EnableHitEvents(bodyId, flag)", &b2Body_EnableHitEvents );
-	function( "b2Body_GetWorld(bodyId)", &b2Body_GetWorld );
-	function( "b2Body_GetShapeCount(bodyId)", &b2Body_GetShapeCount );
-	function( "b2Body_GetJointCount(bodyId)", &b2Body_GetJointCount );
-	function( "b2Body_GetContactCapacity(bodyId)", &b2Body_GetContactCapacity );
-	function( "b2Body_ComputeBounds(bodyId)", &b2Body_ComputeBounds );
-	function( "b2Body_GetMinExtent(bodyId)", &b2Body_GetMinExtent );
-	function( "b2Body_GetMaxExtent(bodyId)", &b2Body_GetMaxExtent );
-	function( "b2Body_GetMaxExtentFromOrigin(bodyId)", &b2Body_GetMaxExtentFromOrigin );
+	function( "b2Body_GetPosition(bodyId)", CHECKED( b2Body_GetPosition ) );
+	function( "b2Body_GetRotation(bodyId)", CHECKED( b2Body_GetRotation ) );
+	function( "b2Body_GetTransform(bodyId)", CHECKED( b2Body_GetTransform ) );
+	function( "b2Body_SetTransform(bodyId, position, rotation)", CHECKED( b2Body_SetTransform ) );
+	function( "b2Body_GetLocalPoint(bodyId, worldPoint)", CHECKED( b2Body_GetLocalPoint ) );
+	function( "b2Body_GetWorldPoint(bodyId, localPoint)", CHECKED( b2Body_GetWorldPoint ) );
+	function( "b2Body_GetLocalVector(bodyId, worldVector)", CHECKED( b2Body_GetLocalVector ) );
+	function( "b2Body_GetWorldVector(bodyId, localVector)", CHECKED( b2Body_GetWorldVector ) );
+	function( "b2Body_GetLinearVelocity(bodyId)", CHECKED( b2Body_GetLinearVelocity ) );
+	function( "b2Body_GetAngularVelocity(bodyId)", CHECKED( b2Body_GetAngularVelocity ) );
+	function( "b2Body_SetLinearVelocity(bodyId, linearVelocity)", CHECKED( b2Body_SetLinearVelocity ) );
+	function( "b2Body_SetAngularVelocity(bodyId, angularVelocity)", CHECKED( b2Body_SetAngularVelocity ) );
+	function( "b2Body_SetTargetTransform(bodyId, target, timeStep, wake)", CHECKED( b2Body_SetTargetTransform ) );
+	function( "b2Body_GetLocalPointVelocity(bodyId, localPoint)", CHECKED( b2Body_GetLocalPointVelocity ) );
+	function( "b2Body_GetWorldPointVelocity(bodyId, worldPoint)", CHECKED( b2Body_GetWorldPointVelocity ) );
+	function( "b2Body_ApplyForce(bodyId, force, point, wake)", CHECKED( b2Body_ApplyForce ) );
+	function( "b2Body_ApplyForceToCenter(bodyId, force, wake)", CHECKED( b2Body_ApplyForceToCenter ) );
+	function( "b2Body_ApplyTorque(bodyId, torque, wake)", CHECKED( b2Body_ApplyTorque ) );
+	function( "b2Body_ClearForces(bodyId)", CHECKED( b2Body_ClearForces ) );
+	function( "b2Body_ApplyLinearImpulse(bodyId, impulse, point, wake)", CHECKED( b2Body_ApplyLinearImpulse ) );
+	function( "b2Body_ApplyLinearImpulseToCenter(bodyId, impulse, wake)", CHECKED( b2Body_ApplyLinearImpulseToCenter ) );
+	function( "b2Body_ApplyAngularImpulse(bodyId, impulse, wake)", CHECKED( b2Body_ApplyAngularImpulse ) );
+	function( "b2Body_GetMass(bodyId)", CHECKED( b2Body_GetMass ) );
+	function( "b2Body_GetRotationalInertia(bodyId)", CHECKED( b2Body_GetRotationalInertia ) );
+	function( "b2Body_GetLocalCenter(bodyId)", CHECKED( b2Body_GetLocalCenter ) );
+	function( "b2Body_GetWorldCenter(bodyId)", CHECKED( b2Body_GetWorldCenter ) );
+	function( "b2Body_SetMassData(bodyId, massData)", CHECKED( b2Body_SetMassData ) );
+	function( "b2Body_GetMassData(bodyId)", CHECKED( b2Body_GetMassData ) );
+	function( "b2Body_UpdateMassFromShapes(bodyId)", CHECKED( b2Body_UpdateMassFromShapes ) );
+	function( "b2Body_SetLinearDamping(bodyId, linearDamping)", CHECKED( b2Body_SetLinearDamping ) );
+	function( "b2Body_GetLinearDamping(bodyId)", CHECKED( b2Body_GetLinearDamping ) );
+	function( "b2Body_SetAngularDamping(bodyId, angularDamping)", CHECKED( b2Body_SetAngularDamping ) );
+	function( "b2Body_GetAngularDamping(bodyId)", CHECKED( b2Body_GetAngularDamping ) );
+	function( "b2Body_SetGravityScale(bodyId, gravityScale)", CHECKED( b2Body_SetGravityScale ) );
+	function( "b2Body_GetGravityScale(bodyId)", CHECKED( b2Body_GetGravityScale ) );
+	function( "b2Body_IsAwake(bodyId)", CHECKED( b2Body_IsAwake ) );
+	function( "b2Body_SetAwake(bodyId, awake)", CHECKED( b2Body_SetAwake ) );
+	function( "b2Body_WakeTouching(bodyId)", CHECKED( b2Body_WakeTouching ) );
+	function( "b2Body_EnableSleeping(bodyId, enableSleep)", CHECKED( b2Body_EnableSleeping ) );
+	function( "b2Body_IsSleepingEnabled(bodyId)", CHECKED( b2Body_IsSleepingEnabled ) );
+	function( "b2Body_SetSleepThreshold(bodyId, sleepThreshold)", CHECKED( b2Body_SetSleepThreshold ) );
+	function( "b2Body_GetSleepThreshold(bodyId)", CHECKED( b2Body_GetSleepThreshold ) );
+	function( "b2Body_SetSafetyFactor(bodyId, safetyFactor)", CHECKED( b2Body_SetSafetyFactor ) );
+	function( "b2Body_GetSafetyFactor(bodyId)", CHECKED( b2Body_GetSafetyFactor ) );
+	function( "b2Body_IsEnabled(bodyId)", CHECKED( b2Body_IsEnabled ) );
+	function( "b2Body_Disable(bodyId)", CHECKED( b2Body_Disable ) );
+	function( "b2Body_Enable(bodyId)", CHECKED( b2Body_Enable ) );
+	function( "b2Body_SetBullet(bodyId, flag)", CHECKED( b2Body_SetBullet ) );
+	function( "b2Body_IsBullet(bodyId)", CHECKED( b2Body_IsBullet ) );
+	function( "b2Body_EnableContactRecycling(bodyId, flag)", CHECKED( b2Body_EnableContactRecycling ) );
+	function( "b2Body_IsContactRecyclingEnabled(bodyId)", CHECKED( b2Body_IsContactRecyclingEnabled ) );
+	function( "b2Body_EnableContactEvents(bodyId, flag)", CHECKED( b2Body_EnableContactEvents ) );
+	function( "b2Body_EnableHitEvents(bodyId, flag)", CHECKED( b2Body_EnableHitEvents ) );
+	function( "b2Body_GetWorld(bodyId)", CHECKED( b2Body_GetWorld ) );
+	function( "b2Body_GetShapeCount(bodyId)", CHECKED( b2Body_GetShapeCount ) );
+	function( "b2Body_GetJointCount(bodyId)", CHECKED( b2Body_GetJointCount ) );
+	function( "b2Body_GetContactCapacity(bodyId)", CHECKED( b2Body_GetContactCapacity ) );
+	function( "b2Body_ComputeBounds(bodyId)", CHECKED( b2Body_ComputeBounds ) );
+	function( "b2Body_GetMinExtent(bodyId)", CHECKED( b2Body_GetMinExtent ) );
+	function( "b2Body_GetMaxExtent(bodyId)", CHECKED( b2Body_GetMaxExtent ) );
+	function( "b2Body_GetMaxExtentFromOrigin(bodyId)", CHECKED( b2Body_GetMaxExtentFromOrigin ) );
 
 	// Shape
-	function( "b2Shape_IsValid(id)", &b2Shape_IsValid );
-	function( "b2Shape_GetBody(shapeId)", &b2Shape_GetBody );
-	function( "b2Shape_GetWorld(shapeId)", &b2Shape_GetWorld );
-	function( "b2Shape_IsSensor(shapeId)", &b2Shape_IsSensor );
-	function( "b2Shape_SetDensity(shapeId, density, updateBodyMass)", &b2Shape_SetDensity );
-	function( "b2Shape_GetDensity(shapeId)", &b2Shape_GetDensity );
-	function( "b2Shape_SetFriction(shapeId, friction)", &b2Shape_SetFriction );
-	function( "b2Shape_GetFriction(shapeId)", &b2Shape_GetFriction );
-	function( "b2Shape_SetRestitution(shapeId, restitution)", &b2Shape_SetRestitution );
-	function( "b2Shape_GetRestitution(shapeId)", &b2Shape_GetRestitution );
-	function( "b2Shape_SetUserMaterial(shapeId, material)", &b2Shape_SetUserMaterial );
-	function( "b2Shape_GetUserMaterial(shapeId)", &b2Shape_GetUserMaterial );
-	function( "b2Shape_GetSurfaceMaterial(shapeId)", &b2Shape_GetSurfaceMaterial );
-	function( "b2Shape_GetFilter(shapeId)", &b2Shape_GetFilter );
-	function( "b2Shape_SetFilter(shapeId, filter)", &b2Shape_SetFilter );
-	function( "b2Shape_EnableSensorEvents(shapeId, flag)", &b2Shape_EnableSensorEvents );
-	function( "b2Shape_AreSensorEventsEnabled(shapeId)", &b2Shape_AreSensorEventsEnabled );
-	function( "b2Shape_EnableContactEvents(shapeId, flag)", &b2Shape_EnableContactEvents );
-	function( "b2Shape_AreContactEventsEnabled(shapeId)", &b2Shape_AreContactEventsEnabled );
-	function( "b2Shape_EnablePreSolveEvents(shapeId, flag)", &b2Shape_EnablePreSolveEvents );
-	function( "b2Shape_ArePreSolveEventsEnabled(shapeId)", &b2Shape_ArePreSolveEventsEnabled );
-	function( "b2Shape_EnableHitEvents(shapeId, flag)", &b2Shape_EnableHitEvents );
-	function( "b2Shape_AreHitEventsEnabled(shapeId)", &b2Shape_AreHitEventsEnabled );
-	function( "b2Shape_TestPoint(shapeId, point)", &b2Shape_TestPoint );
-	function( "b2Shape_CastRay(shapeId, origin, translation)", &b2Shape_CastRay );
-	function( "b2Shape_GetCircle(shapeId)", &b2Shape_GetCircle );
-	function( "b2Shape_GetSegment(shapeId)", &b2Shape_GetSegment );
-	function( "b2Shape_GetChainSegment(shapeId)", &b2Shape_GetChainSegment );
-	function( "b2Shape_GetCapsule(shapeId)", &b2Shape_GetCapsule );
-	function( "b2Shape_GetPolygon(shapeId)", &b2Shape_GetPolygon );
-	function( "b2Shape_GetParentChain(shapeId)", &b2Shape_GetParentChain );
-	function( "b2Shape_GetContactCapacity(shapeId)", &b2Shape_GetContactCapacity );
-	function( "b2Shape_GetSensorCapacity(shapeId)", &b2Shape_GetSensorCapacity );
-	function( "b2Shape_GetBounds(shapeId)", &b2Shape_GetBounds );
-	function( "b2Shape_ComputeMassData(shapeId)", &b2Shape_ComputeMassData );
-	function( "b2Shape_GetClosestPoint(shapeId, target)", &b2Shape_GetClosestPoint );
-	function( "b2Shape_ApplyWind(shapeId, wind, drag, lift, wake)", &b2Shape_ApplyWind );
+	function( "b2Shape_GetBody(shapeId)", CHECKED( b2Shape_GetBody ) );
+	function( "b2Shape_GetWorld(shapeId)", CHECKED( b2Shape_GetWorld ) );
+	function( "b2Shape_IsSensor(shapeId)", CHECKED( b2Shape_IsSensor ) );
+	function( "b2Shape_SetDensity(shapeId, density, updateBodyMass)", CHECKED( b2Shape_SetDensity ) );
+	function( "b2Shape_GetDensity(shapeId)", CHECKED( b2Shape_GetDensity ) );
+	function( "b2Shape_SetFriction(shapeId, friction)", CHECKED( b2Shape_SetFriction ) );
+	function( "b2Shape_GetFriction(shapeId)", CHECKED( b2Shape_GetFriction ) );
+	function( "b2Shape_SetRestitution(shapeId, restitution)", CHECKED( b2Shape_SetRestitution ) );
+	function( "b2Shape_GetRestitution(shapeId)", CHECKED( b2Shape_GetRestitution ) );
+	function( "b2Shape_SetUserMaterial(shapeId, material)", CHECKED( b2Shape_SetUserMaterial ) );
+	function( "b2Shape_GetUserMaterial(shapeId)", CHECKED( b2Shape_GetUserMaterial ) );
+	function( "b2Shape_GetSurfaceMaterial(shapeId)", CHECKED( b2Shape_GetSurfaceMaterial ) );
+	function( "b2Shape_GetFilter(shapeId)", CHECKED( b2Shape_GetFilter ) );
+	function( "b2Shape_SetFilter(shapeId, filter)", CHECKED( b2Shape_SetFilter ) );
+	function( "b2Shape_EnableSensorEvents(shapeId, flag)", CHECKED( b2Shape_EnableSensorEvents ) );
+	function( "b2Shape_AreSensorEventsEnabled(shapeId)", CHECKED( b2Shape_AreSensorEventsEnabled ) );
+	function( "b2Shape_EnableContactEvents(shapeId, flag)", CHECKED( b2Shape_EnableContactEvents ) );
+	function( "b2Shape_AreContactEventsEnabled(shapeId)", CHECKED( b2Shape_AreContactEventsEnabled ) );
+	function( "b2Shape_EnablePreSolveEvents(shapeId, flag)", CHECKED( b2Shape_EnablePreSolveEvents ) );
+	function( "b2Shape_ArePreSolveEventsEnabled(shapeId)", CHECKED( b2Shape_ArePreSolveEventsEnabled ) );
+	function( "b2Shape_EnableHitEvents(shapeId, flag)", CHECKED( b2Shape_EnableHitEvents ) );
+	function( "b2Shape_AreHitEventsEnabled(shapeId)", CHECKED( b2Shape_AreHitEventsEnabled ) );
+	function( "b2Shape_TestPoint(shapeId, point)", CHECKED( b2Shape_TestPoint ) );
+	function( "b2Shape_CastRay(shapeId, origin, translation)", CHECKED( b2Shape_CastRay ) );
+	function( "b2Shape_GetParentChain(shapeId)", CHECKED( b2Shape_GetParentChain ) );
+	function( "b2Shape_GetContactCapacity(shapeId)", CHECKED( b2Shape_GetContactCapacity ) );
+	function( "b2Shape_GetSensorCapacity(shapeId)", CHECKED( b2Shape_GetSensorCapacity ) );
+	function( "b2Shape_GetBounds(shapeId)", CHECKED( b2Shape_GetBounds ) );
+	function( "b2Shape_ComputeMassData(shapeId)", CHECKED( b2Shape_ComputeMassData ) );
+	function( "b2Shape_GetClosestPoint(shapeId, target)", CHECKED( b2Shape_GetClosestPoint ) );
+	function( "b2Shape_ApplyWind(shapeId, wind, drag, lift, wake)", CHECKED( b2Shape_ApplyWind ) );
 
 	// Chain
-	function( "b2Chain_GetWorld(chainId)", &b2Chain_GetWorld );
-	function( "b2Chain_GetSegmentCount(chainId)", &b2Chain_GetSegmentCount );
-	function( "b2Chain_GetSurfaceMaterial(chainId, segmentIndex)", &b2Chain_GetSurfaceMaterial );
-	function( "b2Chain_IsValid(id)", &b2Chain_IsValid );
+	function( "b2Chain_GetWorld(chainId)", CHECKED( b2Chain_GetWorld ) );
+	function( "b2Chain_GetSegmentCount(chainId)", CHECKED( b2Chain_GetSegmentCount ) );
 
 	// Joint
-	function( "b2Joint_IsValid(id)", &b2Joint_IsValid );
-	function( "b2Joint_GetBodyA(jointId)", &b2Joint_GetBodyA );
-	function( "b2Joint_GetBodyB(jointId)", &b2Joint_GetBodyB );
-	function( "b2Joint_GetWorld(jointId)", &b2Joint_GetWorld );
-	function( "b2Joint_SetLocalFrameA(jointId, localFrame)", &b2Joint_SetLocalFrameA );
-	function( "b2Joint_GetLocalFrameA(jointId)", &b2Joint_GetLocalFrameA );
-	function( "b2Joint_SetLocalFrameB(jointId, localFrame)", &b2Joint_SetLocalFrameB );
-	function( "b2Joint_GetLocalFrameB(jointId)", &b2Joint_GetLocalFrameB );
-	function( "b2Joint_SetCollideConnected(jointId, shouldCollide)", &b2Joint_SetCollideConnected );
-	function( "b2Joint_GetCollideConnected(jointId)", &b2Joint_GetCollideConnected );
-	function( "b2Joint_WakeBodies(jointId)", &b2Joint_WakeBodies );
-	function( "b2Joint_GetConstraintForce(jointId)", &b2Joint_GetConstraintForce );
-	function( "b2Joint_GetConstraintTorque(jointId)", &b2Joint_GetConstraintTorque );
-	function( "b2Joint_GetLinearSeparation(jointId)", &b2Joint_GetLinearSeparation );
-	function( "b2Joint_GetAngularSeparation(jointId)", &b2Joint_GetAngularSeparation );
-	function( "b2Joint_SetConstraintTuning(jointId, hertz, dampingRatio)", &b2Joint_SetConstraintTuning );
-	function( "b2Joint_SetForceThreshold(jointId, threshold)", &b2Joint_SetForceThreshold );
-	function( "b2Joint_GetForceThreshold(jointId)", &b2Joint_GetForceThreshold );
-	function( "b2Joint_SetTorqueThreshold(jointId, threshold)", &b2Joint_SetTorqueThreshold );
-	function( "b2Joint_GetTorqueThreshold(jointId)", &b2Joint_GetTorqueThreshold );
+	function( "b2Joint_GetBodyA(jointId)", CHECKED( b2Joint_GetBodyA ) );
+	function( "b2Joint_GetBodyB(jointId)", CHECKED( b2Joint_GetBodyB ) );
+	function( "b2Joint_GetWorld(jointId)", CHECKED( b2Joint_GetWorld ) );
+	function( "b2Joint_SetLocalFrameA(jointId, localFrame)", CHECKED( b2Joint_SetLocalFrameA ) );
+	function( "b2Joint_GetLocalFrameA(jointId)", CHECKED( b2Joint_GetLocalFrameA ) );
+	function( "b2Joint_SetLocalFrameB(jointId, localFrame)", CHECKED( b2Joint_SetLocalFrameB ) );
+	function( "b2Joint_GetLocalFrameB(jointId)", CHECKED( b2Joint_GetLocalFrameB ) );
+	function( "b2Joint_SetCollideConnected(jointId, shouldCollide)", CHECKED( b2Joint_SetCollideConnected ) );
+	function( "b2Joint_GetCollideConnected(jointId)", CHECKED( b2Joint_GetCollideConnected ) );
+	function( "b2Joint_WakeBodies(jointId)", CHECKED( b2Joint_WakeBodies ) );
+	function( "b2Joint_GetConstraintForce(jointId)", CHECKED( b2Joint_GetConstraintForce ) );
+	function( "b2Joint_GetConstraintTorque(jointId)", CHECKED( b2Joint_GetConstraintTorque ) );
+	function( "b2Joint_GetLinearSeparation(jointId)", CHECKED( b2Joint_GetLinearSeparation ) );
+	function( "b2Joint_GetAngularSeparation(jointId)", CHECKED( b2Joint_GetAngularSeparation ) );
+	function( "b2Joint_SetConstraintTuning(jointId, hertz, dampingRatio)", CHECKED( b2Joint_SetConstraintTuning ) );
+	function( "b2Joint_SetForceThreshold(jointId, threshold)", CHECKED( b2Joint_SetForceThreshold ) );
+	function( "b2Joint_GetForceThreshold(jointId)", CHECKED( b2Joint_GetForceThreshold ) );
+	function( "b2Joint_SetTorqueThreshold(jointId, threshold)", CHECKED( b2Joint_SetTorqueThreshold ) );
+	function( "b2Joint_GetTorqueThreshold(jointId)", CHECKED( b2Joint_GetTorqueThreshold ) );
 
 	// DistanceJoint
-	function( "b2DistanceJoint_SetRestLength(jointId, length)", &b2DistanceJoint_SetRestLength );
-	function( "b2DistanceJoint_GetRestLength(jointId)", &b2DistanceJoint_GetRestLength );
-	function( "b2DistanceJoint_EnableSpring(jointId, enableSpring)", &b2DistanceJoint_EnableSpring );
-	function( "b2DistanceJoint_IsSpringEnabled(jointId)", &b2DistanceJoint_IsSpringEnabled );
-	function( "b2DistanceJoint_SetSpringForceRange(jointId, lowerForce, upperForce)", &b2DistanceJoint_SetSpringForceRange );
-	function( "b2DistanceJoint_SetSpringHertz(jointId, hertz)", &b2DistanceJoint_SetSpringHertz );
-	function( "b2DistanceJoint_SetSpringDampingRatio(jointId, dampingRatio)", &b2DistanceJoint_SetSpringDampingRatio );
-	function( "b2DistanceJoint_GetSpringHertz(jointId)", &b2DistanceJoint_GetSpringHertz );
-	function( "b2DistanceJoint_GetSpringDampingRatio(jointId)", &b2DistanceJoint_GetSpringDampingRatio );
-	function( "b2DistanceJoint_GetSpringForce(jointId)", &b2DistanceJoint_GetSpringForce );
-	function( "b2DistanceJoint_EnableLimit(jointId, enableLimit)", &b2DistanceJoint_EnableLimit );
-	function( "b2DistanceJoint_IsLimitEnabled(jointId)", &b2DistanceJoint_IsLimitEnabled );
-	function( "b2DistanceJoint_SetLimits(jointId, minLength, maxLength)", &b2DistanceJoint_SetLimits );
-	function( "b2DistanceJoint_GetLowerLimit(jointId)", &b2DistanceJoint_GetLowerLimit );
-	function( "b2DistanceJoint_GetUpperLimit(jointId)", &b2DistanceJoint_GetUpperLimit );
-	function( "b2DistanceJoint_GetCurrentLength(jointId)", &b2DistanceJoint_GetCurrentLength );
-	function( "b2DistanceJoint_EnableMotor(jointId, enableMotor)", &b2DistanceJoint_EnableMotor );
-	function( "b2DistanceJoint_IsMotorEnabled(jointId)", &b2DistanceJoint_IsMotorEnabled );
-	function( "b2DistanceJoint_SetTargetMotorSpeed(jointId, motorSpeed)", &b2DistanceJoint_SetTargetMotorSpeed );
-	function( "b2DistanceJoint_GetTargetMotorSpeed(jointId)", &b2DistanceJoint_GetTargetMotorSpeed );
-	function( "b2DistanceJoint_SetMaxMotorForce(jointId, force)", &b2DistanceJoint_SetMaxMotorForce );
-	function( "b2DistanceJoint_GetMaxMotorForce(jointId)", &b2DistanceJoint_GetMaxMotorForce );
-	function( "b2DistanceJoint_GetCurrentMotorForce(jointId)", &b2DistanceJoint_GetCurrentMotorForce );
+	function( "b2DistanceJoint_SetRestLength(jointId, length)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetRestLength ) );
+	function( "b2DistanceJoint_GetRestLength(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetRestLength ) );
+	function( "b2DistanceJoint_EnableSpring(jointId, enableSpring)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_EnableSpring ) );
+	function( "b2DistanceJoint_IsSpringEnabled(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_IsSpringEnabled ) );
+	function( "b2DistanceJoint_SetSpringForceRange(jointId, lowerForce, upperForce)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetSpringForceRange ) );
+	function( "b2DistanceJoint_SetSpringHertz(jointId, hertz)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetSpringHertz ) );
+	function( "b2DistanceJoint_SetSpringDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetSpringDampingRatio ) );
+	function( "b2DistanceJoint_GetSpringHertz(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetSpringHertz ) );
+	function( "b2DistanceJoint_GetSpringDampingRatio(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetSpringDampingRatio ) );
+	function( "b2DistanceJoint_GetSpringForce(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetSpringForce ) );
+	function( "b2DistanceJoint_EnableLimit(jointId, enableLimit)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_EnableLimit ) );
+	function( "b2DistanceJoint_IsLimitEnabled(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_IsLimitEnabled ) );
+	function( "b2DistanceJoint_SetLimits(jointId, minLength, maxLength)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetLimits ) );
+	function( "b2DistanceJoint_GetLowerLimit(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetLowerLimit ) );
+	function( "b2DistanceJoint_GetUpperLimit(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetUpperLimit ) );
+	function( "b2DistanceJoint_GetCurrentLength(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetCurrentLength ) );
+	function( "b2DistanceJoint_EnableMotor(jointId, enableMotor)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_EnableMotor ) );
+	function( "b2DistanceJoint_IsMotorEnabled(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_IsMotorEnabled ) );
+	function( "b2DistanceJoint_SetTargetMotorSpeed(jointId, motorSpeed)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetTargetMotorSpeed ) );
+	function( "b2DistanceJoint_GetTargetMotorSpeed(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetTargetMotorSpeed ) );
+	function( "b2DistanceJoint_SetMaxMotorForce(jointId, force)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetMaxMotorForce ) );
+	function( "b2DistanceJoint_GetMaxMotorForce(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetMaxMotorForce ) );
+	function( "b2DistanceJoint_GetCurrentMotorForce(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetCurrentMotorForce ) );
 
 	// MotorJoint
-	function( "b2MotorJoint_SetLinearVelocity(jointId, velocity)", &b2MotorJoint_SetLinearVelocity );
-	function( "b2MotorJoint_GetLinearVelocity(jointId)", &b2MotorJoint_GetLinearVelocity );
-	function( "b2MotorJoint_SetAngularVelocity(jointId, velocity)", &b2MotorJoint_SetAngularVelocity );
-	function( "b2MotorJoint_GetAngularVelocity(jointId)", &b2MotorJoint_GetAngularVelocity );
-	function( "b2MotorJoint_SetMaxVelocityForce(jointId, maxForce)", &b2MotorJoint_SetMaxVelocityForce );
-	function( "b2MotorJoint_GetMaxVelocityForce(jointId)", &b2MotorJoint_GetMaxVelocityForce );
-	function( "b2MotorJoint_SetMaxVelocityTorque(jointId, maxTorque)", &b2MotorJoint_SetMaxVelocityTorque );
-	function( "b2MotorJoint_GetMaxVelocityTorque(jointId)", &b2MotorJoint_GetMaxVelocityTorque );
-	function( "b2MotorJoint_SetLinearHertz(jointId, hertz)", &b2MotorJoint_SetLinearHertz );
-	function( "b2MotorJoint_GetLinearHertz(jointId)", &b2MotorJoint_GetLinearHertz );
-	function( "b2MotorJoint_SetLinearDampingRatio(jointId, damping)", &b2MotorJoint_SetLinearDampingRatio );
-	function( "b2MotorJoint_GetLinearDampingRatio(jointId)", &b2MotorJoint_GetLinearDampingRatio );
-	function( "b2MotorJoint_SetAngularHertz(jointId, hertz)", &b2MotorJoint_SetAngularHertz );
-	function( "b2MotorJoint_GetAngularHertz(jointId)", &b2MotorJoint_GetAngularHertz );
-	function( "b2MotorJoint_SetAngularDampingRatio(jointId, damping)", &b2MotorJoint_SetAngularDampingRatio );
-	function( "b2MotorJoint_GetAngularDampingRatio(jointId)", &b2MotorJoint_GetAngularDampingRatio );
-	function( "b2MotorJoint_SetMaxSpringForce(jointId, maxForce)", &b2MotorJoint_SetMaxSpringForce );
-	function( "b2MotorJoint_GetMaxSpringForce(jointId)", &b2MotorJoint_GetMaxSpringForce );
-	function( "b2MotorJoint_SetMaxSpringTorque(jointId, maxTorque)", &b2MotorJoint_SetMaxSpringTorque );
-	function( "b2MotorJoint_GetMaxSpringTorque(jointId)", &b2MotorJoint_GetMaxSpringTorque );
+	function( "b2MotorJoint_SetLinearVelocity(jointId, velocity)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetLinearVelocity ) );
+	function( "b2MotorJoint_GetLinearVelocity(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetLinearVelocity ) );
+	function( "b2MotorJoint_SetAngularVelocity(jointId, velocity)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetAngularVelocity ) );
+	function( "b2MotorJoint_GetAngularVelocity(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetAngularVelocity ) );
+	function( "b2MotorJoint_SetMaxVelocityForce(jointId, maxForce)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetMaxVelocityForce ) );
+	function( "b2MotorJoint_GetMaxVelocityForce(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetMaxVelocityForce ) );
+	function( "b2MotorJoint_SetMaxVelocityTorque(jointId, maxTorque)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetMaxVelocityTorque ) );
+	function( "b2MotorJoint_GetMaxVelocityTorque(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetMaxVelocityTorque ) );
+	function( "b2MotorJoint_SetLinearHertz(jointId, hertz)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetLinearHertz ) );
+	function( "b2MotorJoint_GetLinearHertz(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetLinearHertz ) );
+	function( "b2MotorJoint_SetLinearDampingRatio(jointId, damping)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetLinearDampingRatio ) );
+	function( "b2MotorJoint_GetLinearDampingRatio(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetLinearDampingRatio ) );
+	function( "b2MotorJoint_SetAngularHertz(jointId, hertz)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetAngularHertz ) );
+	function( "b2MotorJoint_GetAngularHertz(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetAngularHertz ) );
+	function( "b2MotorJoint_SetAngularDampingRatio(jointId, damping)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetAngularDampingRatio ) );
+	function( "b2MotorJoint_GetAngularDampingRatio(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetAngularDampingRatio ) );
+	function( "b2MotorJoint_SetMaxSpringForce(jointId, maxForce)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetMaxSpringForce ) );
+	function( "b2MotorJoint_GetMaxSpringForce(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetMaxSpringForce ) );
+	function( "b2MotorJoint_SetMaxSpringTorque(jointId, maxTorque)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_SetMaxSpringTorque ) );
+	function( "b2MotorJoint_GetMaxSpringTorque(jointId)", CHECKED_JOINT( b2_motorJoint, b2MotorJoint_GetMaxSpringTorque ) );
 
 	// MoverJoint
-	function( "b2MoverJoint_SetLinearVelocity(jointId, velocity)", &b2MoverJoint_SetLinearVelocity );
-	function( "b2MoverJoint_GetLinearVelocity(jointId)", &b2MoverJoint_GetLinearVelocity );
-	function( "b2MoverJoint_SetMaxVelocityForce(jointId, maxForce)", &b2MoverJoint_SetMaxVelocityForce );
-	function( "b2MoverJoint_GetMaxVelocityForce(jointId)", &b2MoverJoint_GetMaxVelocityForce );
+	function( "b2MoverJoint_SetLinearVelocity(jointId, velocity)", CHECKED_JOINT( b2_moverJoint, b2MoverJoint_SetLinearVelocity ) );
+	function( "b2MoverJoint_GetLinearVelocity(jointId)", CHECKED_JOINT( b2_moverJoint, b2MoverJoint_GetLinearVelocity ) );
+	function( "b2MoverJoint_SetMaxVelocityForce(jointId, maxForce)", CHECKED_JOINT( b2_moverJoint, b2MoverJoint_SetMaxVelocityForce ) );
+	function( "b2MoverJoint_GetMaxVelocityForce(jointId)", CHECKED_JOINT( b2_moverJoint, b2MoverJoint_GetMaxVelocityForce ) );
 
 	// PogoJoint
-	function( "b2PogoJoint_SetRestLength(jointId, length)", &b2PogoJoint_SetRestLength );
-	function( "b2PogoJoint_GetRestLength(jointId)", &b2PogoJoint_GetRestLength );
-	function( "b2PogoJoint_SetSpringHertz(jointId, hertz)", &b2PogoJoint_SetSpringHertz );
-	function( "b2PogoJoint_GetSpringHertz(jointId)", &b2PogoJoint_GetSpringHertz );
-	function( "b2PogoJoint_SetSpringDampingRatio(jointId, dampingRatio)", &b2PogoJoint_SetSpringDampingRatio );
-	function( "b2PogoJoint_GetSpringDampingRatio(jointId)", &b2PogoJoint_GetSpringDampingRatio );
-	function( "b2PogoJoint_GetCurrentLength(jointId)", &b2PogoJoint_GetCurrentLength );
-	function( "b2PogoJoint_GetCurrentSpeed(jointId)", &b2PogoJoint_GetCurrentSpeed );
-	function( "b2PogoJoint_GetImpulse(jointId)", &b2PogoJoint_GetImpulse );
+	function( "b2PogoJoint_SetRestLength(jointId, length)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_SetRestLength ) );
+	function( "b2PogoJoint_GetRestLength(jointId)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_GetRestLength ) );
+	function( "b2PogoJoint_SetSpringHertz(jointId, hertz)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_SetSpringHertz ) );
+	function( "b2PogoJoint_GetSpringHertz(jointId)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_GetSpringHertz ) );
+	function( "b2PogoJoint_SetSpringDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_SetSpringDampingRatio ) );
+	function( "b2PogoJoint_GetSpringDampingRatio(jointId)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_GetSpringDampingRatio ) );
+	function( "b2PogoJoint_GetCurrentLength(jointId)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_GetCurrentLength ) );
+	function( "b2PogoJoint_GetCurrentSpeed(jointId)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_GetCurrentSpeed ) );
+	function( "b2PogoJoint_GetImpulse(jointId)", CHECKED_JOINT( b2_pogoJoint, b2PogoJoint_GetImpulse ) );
 
 	// PrismaticJoint
-	function( "b2PrismaticJoint_EnableSpring(jointId, enableSpring)", &b2PrismaticJoint_EnableSpring );
-	function( "b2PrismaticJoint_IsSpringEnabled(jointId)", &b2PrismaticJoint_IsSpringEnabled );
-	function( "b2PrismaticJoint_SetSpringHertz(jointId, hertz)", &b2PrismaticJoint_SetSpringHertz );
-	function( "b2PrismaticJoint_GetSpringHertz(jointId)", &b2PrismaticJoint_GetSpringHertz );
-	function( "b2PrismaticJoint_SetSpringDampingRatio(jointId, dampingRatio)", &b2PrismaticJoint_SetSpringDampingRatio );
-	function( "b2PrismaticJoint_GetSpringDampingRatio(jointId)", &b2PrismaticJoint_GetSpringDampingRatio );
-	function( "b2PrismaticJoint_SetTargetTranslation(jointId, translation)", &b2PrismaticJoint_SetTargetTranslation );
-	function( "b2PrismaticJoint_GetTargetTranslation(jointId)", &b2PrismaticJoint_GetTargetTranslation );
-	function( "b2PrismaticJoint_EnableLimit(jointId, enableLimit)", &b2PrismaticJoint_EnableLimit );
-	function( "b2PrismaticJoint_IsLimitEnabled(jointId)", &b2PrismaticJoint_IsLimitEnabled );
-	function( "b2PrismaticJoint_GetLowerLimit(jointId)", &b2PrismaticJoint_GetLowerLimit );
-	function( "b2PrismaticJoint_GetUpperLimit(jointId)", &b2PrismaticJoint_GetUpperLimit );
-	function( "b2PrismaticJoint_SetLimits(jointId, lower, upper)", &b2PrismaticJoint_SetLimits );
-	function( "b2PrismaticJoint_EnableMotor(jointId, enableMotor)", &b2PrismaticJoint_EnableMotor );
-	function( "b2PrismaticJoint_IsMotorEnabled(jointId)", &b2PrismaticJoint_IsMotorEnabled );
-	function( "b2PrismaticJoint_SetTargetMotorSpeed(jointId, motorSpeed)", &b2PrismaticJoint_SetTargetMotorSpeed );
-	function( "b2PrismaticJoint_GetTargetMotorSpeed(jointId)", &b2PrismaticJoint_GetTargetMotorSpeed );
-	function( "b2PrismaticJoint_SetMaxMotorForce(jointId, force)", &b2PrismaticJoint_SetMaxMotorForce );
-	function( "b2PrismaticJoint_GetMaxMotorForce(jointId)", &b2PrismaticJoint_GetMaxMotorForce );
-	function( "b2PrismaticJoint_GetCurrentTranslation(jointId)", &b2PrismaticJoint_GetCurrentTranslation );
-	function( "b2PrismaticJoint_GetCurrentSpeed(jointId)", &b2PrismaticJoint_GetCurrentSpeed );
-	function( "b2PrismaticJoint_GetCurrentMotorForce(jointId)", &b2PrismaticJoint_GetCurrentMotorForce );
+	function( "b2PrismaticJoint_EnableSpring(jointId, enableSpring)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_EnableSpring ) );
+	function( "b2PrismaticJoint_IsSpringEnabled(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_IsSpringEnabled ) );
+	function( "b2PrismaticJoint_SetSpringHertz(jointId, hertz)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_SetSpringHertz ) );
+	function( "b2PrismaticJoint_GetSpringHertz(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetSpringHertz ) );
+	function( "b2PrismaticJoint_SetSpringDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_SetSpringDampingRatio ) );
+	function( "b2PrismaticJoint_GetSpringDampingRatio(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetSpringDampingRatio ) );
+	function( "b2PrismaticJoint_SetTargetTranslation(jointId, translation)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_SetTargetTranslation ) );
+	function( "b2PrismaticJoint_GetTargetTranslation(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetTargetTranslation ) );
+	function( "b2PrismaticJoint_EnableLimit(jointId, enableLimit)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_EnableLimit ) );
+	function( "b2PrismaticJoint_IsLimitEnabled(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_IsLimitEnabled ) );
+	function( "b2PrismaticJoint_GetLowerLimit(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetLowerLimit ) );
+	function( "b2PrismaticJoint_GetUpperLimit(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetUpperLimit ) );
+	function( "b2PrismaticJoint_SetLimits(jointId, lower, upper)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_SetLimits ) );
+	function( "b2PrismaticJoint_EnableMotor(jointId, enableMotor)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_EnableMotor ) );
+	function( "b2PrismaticJoint_IsMotorEnabled(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_IsMotorEnabled ) );
+	function( "b2PrismaticJoint_SetTargetMotorSpeed(jointId, motorSpeed)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_SetTargetMotorSpeed ) );
+	function( "b2PrismaticJoint_GetTargetMotorSpeed(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetTargetMotorSpeed ) );
+	function( "b2PrismaticJoint_SetMaxMotorForce(jointId, force)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_SetMaxMotorForce ) );
+	function( "b2PrismaticJoint_GetMaxMotorForce(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetMaxMotorForce ) );
+	function( "b2PrismaticJoint_GetCurrentTranslation(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetCurrentTranslation ) );
+	function( "b2PrismaticJoint_GetCurrentSpeed(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetCurrentSpeed ) );
+	function( "b2PrismaticJoint_GetCurrentMotorForce(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetCurrentMotorForce ) );
 
 	// RevoluteJoint
-	function( "b2RevoluteJoint_EnableSpring(jointId, enableSpring)", &b2RevoluteJoint_EnableSpring );
-	function( "b2RevoluteJoint_IsSpringEnabled(jointId)", &b2RevoluteJoint_IsSpringEnabled );
-	function( "b2RevoluteJoint_SetSpringHertz(jointId, hertz)", &b2RevoluteJoint_SetSpringHertz );
-	function( "b2RevoluteJoint_GetSpringHertz(jointId)", &b2RevoluteJoint_GetSpringHertz );
-	function( "b2RevoluteJoint_SetSpringDampingRatio(jointId, dampingRatio)", &b2RevoluteJoint_SetSpringDampingRatio );
-	function( "b2RevoluteJoint_GetSpringDampingRatio(jointId)", &b2RevoluteJoint_GetSpringDampingRatio );
-	function( "b2RevoluteJoint_SetTargetAngle(jointId, angle)", &b2RevoluteJoint_SetTargetAngle );
-	function( "b2RevoluteJoint_GetTargetAngle(jointId)", &b2RevoluteJoint_GetTargetAngle );
-	function( "b2RevoluteJoint_EnableLimit(jointId, enableLimit)", &b2RevoluteJoint_EnableLimit );
-	function( "b2RevoluteJoint_IsLimitEnabled(jointId)", &b2RevoluteJoint_IsLimitEnabled );
-	function( "b2RevoluteJoint_GetLowerLimit(jointId)", &b2RevoluteJoint_GetLowerLimit );
-	function( "b2RevoluteJoint_GetUpperLimit(jointId)", &b2RevoluteJoint_GetUpperLimit );
-	function( "b2RevoluteJoint_SetLimits(jointId, lower, upper)", &b2RevoluteJoint_SetLimits );
-	function( "b2RevoluteJoint_EnableMotor(jointId, enableMotor)", &b2RevoluteJoint_EnableMotor );
-	function( "b2RevoluteJoint_IsMotorEnabled(jointId)", &b2RevoluteJoint_IsMotorEnabled );
-	function( "b2RevoluteJoint_SetTargetMotorSpeed(jointId, motorSpeed)", &b2RevoluteJoint_SetTargetMotorSpeed );
-	function( "b2RevoluteJoint_GetTargetMotorSpeed(jointId)", &b2RevoluteJoint_GetTargetMotorSpeed );
-	function( "b2RevoluteJoint_SetMaxMotorTorque(jointId, torque)", &b2RevoluteJoint_SetMaxMotorTorque );
-	function( "b2RevoluteJoint_GetMaxMotorTorque(jointId)", &b2RevoluteJoint_GetMaxMotorTorque );
-	function( "b2RevoluteJoint_GetCurrentAngle(jointId)", &b2RevoluteJoint_GetCurrentAngle );
-	function( "b2RevoluteJoint_GetCurrentSpeed(jointId)", &b2RevoluteJoint_GetCurrentSpeed );
-	function( "b2RevoluteJoint_GetCurrentMotorTorque(jointId)", &b2RevoluteJoint_GetCurrentMotorTorque );
+	function( "b2RevoluteJoint_EnableSpring(jointId, enableSpring)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_EnableSpring ) );
+	function( "b2RevoluteJoint_IsSpringEnabled(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_IsSpringEnabled ) );
+	function( "b2RevoluteJoint_SetSpringHertz(jointId, hertz)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_SetSpringHertz ) );
+	function( "b2RevoluteJoint_GetSpringHertz(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetSpringHertz ) );
+	function( "b2RevoluteJoint_SetSpringDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_SetSpringDampingRatio ) );
+	function( "b2RevoluteJoint_GetSpringDampingRatio(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetSpringDampingRatio ) );
+	function( "b2RevoluteJoint_SetTargetAngle(jointId, angle)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_SetTargetAngle ) );
+	function( "b2RevoluteJoint_GetTargetAngle(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetTargetAngle ) );
+	function( "b2RevoluteJoint_EnableLimit(jointId, enableLimit)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_EnableLimit ) );
+	function( "b2RevoluteJoint_IsLimitEnabled(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_IsLimitEnabled ) );
+	function( "b2RevoluteJoint_GetLowerLimit(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetLowerLimit ) );
+	function( "b2RevoluteJoint_GetUpperLimit(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetUpperLimit ) );
+	function( "b2RevoluteJoint_SetLimits(jointId, lower, upper)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_SetLimits ) );
+	function( "b2RevoluteJoint_EnableMotor(jointId, enableMotor)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_EnableMotor ) );
+	function( "b2RevoluteJoint_IsMotorEnabled(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_IsMotorEnabled ) );
+	function( "b2RevoluteJoint_SetTargetMotorSpeed(jointId, motorSpeed)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_SetTargetMotorSpeed ) );
+	function( "b2RevoluteJoint_GetTargetMotorSpeed(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetTargetMotorSpeed ) );
+	function( "b2RevoluteJoint_SetMaxMotorTorque(jointId, torque)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_SetMaxMotorTorque ) );
+	function( "b2RevoluteJoint_GetMaxMotorTorque(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetMaxMotorTorque ) );
+	function( "b2RevoluteJoint_GetCurrentAngle(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetCurrentAngle ) );
+	function( "b2RevoluteJoint_GetCurrentSpeed(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetCurrentSpeed ) );
+	function( "b2RevoluteJoint_GetCurrentMotorTorque(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetCurrentMotorTorque ) );
 
 	// WeldJoint
-	function( "b2WeldJoint_SetLinearHertz(jointId, hertz)", &b2WeldJoint_SetLinearHertz );
-	function( "b2WeldJoint_GetLinearHertz(jointId)", &b2WeldJoint_GetLinearHertz );
-	function( "b2WeldJoint_SetLinearDampingRatio(jointId, dampingRatio)", &b2WeldJoint_SetLinearDampingRatio );
-	function( "b2WeldJoint_GetLinearDampingRatio(jointId)", &b2WeldJoint_GetLinearDampingRatio );
-	function( "b2WeldJoint_SetAngularHertz(jointId, hertz)", &b2WeldJoint_SetAngularHertz );
-	function( "b2WeldJoint_GetAngularHertz(jointId)", &b2WeldJoint_GetAngularHertz );
-	function( "b2WeldJoint_SetAngularDampingRatio(jointId, dampingRatio)", &b2WeldJoint_SetAngularDampingRatio );
-	function( "b2WeldJoint_GetAngularDampingRatio(jointId)", &b2WeldJoint_GetAngularDampingRatio );
+	function( "b2WeldJoint_SetLinearHertz(jointId, hertz)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_SetLinearHertz ) );
+	function( "b2WeldJoint_GetLinearHertz(jointId)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_GetLinearHertz ) );
+	function( "b2WeldJoint_SetLinearDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_SetLinearDampingRatio ) );
+	function( "b2WeldJoint_GetLinearDampingRatio(jointId)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_GetLinearDampingRatio ) );
+	function( "b2WeldJoint_SetAngularHertz(jointId, hertz)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_SetAngularHertz ) );
+	function( "b2WeldJoint_GetAngularHertz(jointId)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_GetAngularHertz ) );
+	function( "b2WeldJoint_SetAngularDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_SetAngularDampingRatio ) );
+	function( "b2WeldJoint_GetAngularDampingRatio(jointId)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_GetAngularDampingRatio ) );
 
 	// WheelJoint
-	function( "b2WheelJoint_EnableSpring(jointId, enableSpring)", &b2WheelJoint_EnableSpring );
-	function( "b2WheelJoint_IsSpringEnabled(jointId)", &b2WheelJoint_IsSpringEnabled );
-	function( "b2WheelJoint_SetSpringHertz(jointId, hertz)", &b2WheelJoint_SetSpringHertz );
-	function( "b2WheelJoint_GetSpringHertz(jointId)", &b2WheelJoint_GetSpringHertz );
-	function( "b2WheelJoint_SetSpringDampingRatio(jointId, dampingRatio)", &b2WheelJoint_SetSpringDampingRatio );
-	function( "b2WheelJoint_GetSpringDampingRatio(jointId)", &b2WheelJoint_GetSpringDampingRatio );
-	function( "b2WheelJoint_EnableLimit(jointId, enableLimit)", &b2WheelJoint_EnableLimit );
-	function( "b2WheelJoint_IsLimitEnabled(jointId)", &b2WheelJoint_IsLimitEnabled );
-	function( "b2WheelJoint_GetLowerLimit(jointId)", &b2WheelJoint_GetLowerLimit );
-	function( "b2WheelJoint_GetUpperLimit(jointId)", &b2WheelJoint_GetUpperLimit );
-	function( "b2WheelJoint_SetLimits(jointId, lower, upper)", &b2WheelJoint_SetLimits );
-	function( "b2WheelJoint_EnableMotor(jointId, enableMotor)", &b2WheelJoint_EnableMotor );
-	function( "b2WheelJoint_IsMotorEnabled(jointId)", &b2WheelJoint_IsMotorEnabled );
-	function( "b2WheelJoint_SetTargetMotorSpeed(jointId, motorSpeed)", &b2WheelJoint_SetTargetMotorSpeed );
-	function( "b2WheelJoint_GetTargetMotorSpeed(jointId)", &b2WheelJoint_GetTargetMotorSpeed );
-	function( "b2WheelJoint_SetMaxMotorTorque(jointId, torque)", &b2WheelJoint_SetMaxMotorTorque );
-	function( "b2WheelJoint_GetMaxMotorTorque(jointId)", &b2WheelJoint_GetMaxMotorTorque );
-	function( "b2WheelJoint_GetCurrentMotorTorque(jointId)", &b2WheelJoint_GetCurrentMotorTorque );
+	function( "b2WheelJoint_EnableSpring(jointId, enableSpring)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_EnableSpring ) );
+	function( "b2WheelJoint_IsSpringEnabled(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_IsSpringEnabled ) );
+	function( "b2WheelJoint_SetSpringHertz(jointId, hertz)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_SetSpringHertz ) );
+	function( "b2WheelJoint_GetSpringHertz(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetSpringHertz ) );
+	function( "b2WheelJoint_SetSpringDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_SetSpringDampingRatio ) );
+	function( "b2WheelJoint_GetSpringDampingRatio(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetSpringDampingRatio ) );
+	function( "b2WheelJoint_EnableLimit(jointId, enableLimit)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_EnableLimit ) );
+	function( "b2WheelJoint_IsLimitEnabled(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_IsLimitEnabled ) );
+	function( "b2WheelJoint_GetLowerLimit(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetLowerLimit ) );
+	function( "b2WheelJoint_GetUpperLimit(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetUpperLimit ) );
+	function( "b2WheelJoint_SetLimits(jointId, lower, upper)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_SetLimits ) );
+	function( "b2WheelJoint_EnableMotor(jointId, enableMotor)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_EnableMotor ) );
+	function( "b2WheelJoint_IsMotorEnabled(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_IsMotorEnabled ) );
+	function( "b2WheelJoint_SetTargetMotorSpeed(jointId, motorSpeed)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_SetTargetMotorSpeed ) );
+	function( "b2WheelJoint_GetTargetMotorSpeed(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetTargetMotorSpeed ) );
+	function( "b2WheelJoint_SetMaxMotorTorque(jointId, torque)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_SetMaxMotorTorque ) );
+	function( "b2WheelJoint_GetMaxMotorTorque(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetMaxMotorTorque ) );
+	function( "b2WheelJoint_GetCurrentMotorTorque(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetCurrentMotorTorque ) );
 
 	// Contact
-	function( "b2Contact_IsValid(id)", &b2Contact_IsValid );
-	function( "b2Contact_GetData(contactId)", &b2Contact_GetData );
+	function( "b2Contact_GetData(contactId)", CHECKED( b2Contact_GetData ) );
 
 	// Value types the scan above does not know.
-	function( "b2Body_SetMotionLocks(bodyId, locks)", &b2Body_SetMotionLocks );
-	function( "b2Body_GetMotionLocks(bodyId)", &b2Body_GetMotionLocks );
-	function( "b2World_GetMaxCapacity(worldId)", &b2World_GetMaxCapacity );
+	function( "b2Body_SetMotionLocks(bodyId, locks)", CHECKED( b2Body_SetMotionLocks ) );
+	function( "b2Body_GetMotionLocks(bodyId)", CHECKED( b2Body_GetMotionLocks ) );
+	function( "b2World_GetMaxCapacity(worldId)", CHECKED( b2World_GetMaxCapacity ) );
+
+	// ---- validity -----------------------------------------------------------------------------
+	function( "b2World_IsValid(id)", &worldIsValid );
+	function( "b2Body_IsValid(id)", &bodyIsValid );
+	function( "b2Shape_IsValid(id)", &shapeIsValid );
+	function( "b2Joint_IsValid(id)", &jointIsValid );
+	function( "b2Chain_IsValid(id)", &chainIsValid );
+	function( "b2Contact_IsValid(id)", &contactIsValid );
 
 	// ---- enum-typed functions as numbers --------------------------------------------------
 	function( "b2Body_GetType(bodyId)", &bodyGetType );
@@ -2128,194 +3045,218 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "nilo_DefaultBuoyancyInput()", &defaultBuoyancyInput );
 	function( "nilo_DefaultDrawOptions()", &defaultDrawOptions );
 
-	function( "b2CreateWorld(def)", +[]( b2WorldDef def ) {
-		const b2WorldDef d = fixWorldDef( def );
-		return b2CreateWorld( &d );
-	} );
-	function( "b2World_Explode(worldId, def)", +[]( b2WorldId worldId, b2ExplosionDef def ) { b2World_Explode( worldId, &def ); } );
+	// ---- worlds, bodies, shapes, chains and joints ------------------------------------------
+	function( "b2CreateWorld(def)", &createWorld );
+	function( "b2DestroyWorld(worldId)", &destroyWorld );
+	function( "b2World_Step(worldId, timeStep, subStepCount)", &worldStep );
+	function( "b2World_Explode(worldId, def)", &worldExplode );
 	function( "b2World_CastMover(worldId, mover, translation, filter)", &worldCastMover );
 	function( "b2World_GetContactTuning(worldId)", &worldGetContactTuning );
-	function( "b2CreateBody(worldId, def)", +[]( b2WorldId worldId, b2BodyDef def ) {
-		const b2BodyDef d = fixBodyDef( def );
-		return b2CreateBody( worldId, &d );
-	} );
-	function( "b2CreateCircleShape(bodyId, def, circle)", +[]( b2BodyId bodyId, b2ShapeDef def, b2Circle circle ) {
-		const b2ShapeDef d = fixShapeDef( def );
-		return b2CreateCircleShape( bodyId, &d, &circle );
-	} );
-	function( "b2CreateSegmentShape(bodyId, def, segment)", +[]( b2BodyId bodyId, b2ShapeDef def, b2Segment segment ) {
-		const b2ShapeDef d = fixShapeDef( def );
-		return b2CreateSegmentShape( bodyId, &d, &segment );
-	} );
-	function( "b2CreateChainSegmentShape(bodyId, def, chainSegment)",
-			  +[]( b2BodyId bodyId, b2ShapeDef def, b2ChainSegment segment ) {
-				  const b2ShapeDef d = fixShapeDef( def );
-				  return b2CreateChainSegmentShape( bodyId, &d, &segment );
-			  } );
-	function( "b2CreateCapsuleShape(bodyId, def, capsule)", +[]( b2BodyId bodyId, b2ShapeDef def, b2Capsule capsule ) {
-		const b2ShapeDef d = fixShapeDef( def );
-		return b2CreateCapsuleShape( bodyId, &d, &capsule );
-	} );
-	function( "b2CreatePolygonShape(bodyId, def, polygon)", +[]( b2BodyId bodyId, b2ShapeDef def, b2Polygon polygon ) {
-		const b2ShapeDef d = fixShapeDef( def );
-		return b2CreatePolygonShape( bodyId, &d, &polygon );
-	} );
-	function( "b2Shape_SetSurfaceMaterial(shapeId, material)",
-			  +[]( b2ShapeId shapeId, b2SurfaceMaterial material ) { b2Shape_SetSurfaceMaterial( shapeId, &material ); } );
-	function( "b2Shape_SetCircle(shapeId, circle)", +[]( b2ShapeId shapeId, b2Circle circle ) { b2Shape_SetCircle( shapeId, &circle ); } );
-	function( "b2Shape_SetCapsule(shapeId, capsule)", +[]( b2ShapeId shapeId, b2Capsule capsule ) { b2Shape_SetCapsule( shapeId, &capsule ); } );
-	function( "b2Shape_SetSegment(shapeId, segment)", +[]( b2ShapeId shapeId, b2Segment segment ) { b2Shape_SetSegment( shapeId, &segment ); } );
-	function( "b2Shape_SetPolygon(shapeId, polygon)", +[]( b2ShapeId shapeId, b2Polygon polygon ) { b2Shape_SetPolygon( shapeId, &polygon ); } );
-	function( "b2Shape_SetChainSegment(shapeId, chainSegment)",
-			  +[]( b2ShapeId shapeId, b2ChainSegment segment ) { b2Shape_SetChainSegment( shapeId, &segment ); } );
+	function( "b2CreateBody(worldId, def)", &createBody );
+	function( "b2CreateCircleShape(bodyId, def, circle)", &CreateShape<b2Circle, b2CreateCircleShape>::call );
+	function( "b2CreateSegmentShape(bodyId, def, segment)", &CreateShape<b2Segment, b2CreateSegmentShape>::call );
+	function( "b2CreateChainSegmentShape(bodyId, def, chainSegment)", &CreateShape<b2ChainSegment, b2CreateChainSegmentShape>::call );
+	function( "b2CreateCapsuleShape(bodyId, def, capsule)", &CreateShape<b2Capsule, b2CreateCapsuleShape>::call );
+	function( "b2CreatePolygonShape(bodyId, def, polygon)", &CreateShape<b2Polygon, b2CreatePolygonShape>::call );
+	function( "b2Shape_SetSurfaceMaterial(shapeId, material)", &shapeSetSurfaceMaterial );
+	function( "b2Shape_SetCircle(shapeId, circle)", &SetShape<b2Circle, b2Shape_SetCircle>::call );
+	function( "b2Shape_SetCapsule(shapeId, capsule)", &SetShape<b2Capsule, b2Shape_SetCapsule>::call );
+	function( "b2Shape_SetSegment(shapeId, segment)", &SetShape<b2Segment, b2Shape_SetSegment>::call );
+	function( "b2Shape_SetPolygon(shapeId, polygon)", &SetShape<b2Polygon, b2Shape_SetPolygon>::call );
+	function( "b2Shape_SetChainSegment(shapeId, chainSegment)", &SetShape<b2ChainSegment, b2Shape_SetChainSegment>::call );
+	function( "b2Shape_GetCircle(shapeId)", &GetShape<b2Circle, b2Shape_GetCircle, b2_circleShape>::call );
+	function( "b2Shape_GetSegment(shapeId)", &GetShape<b2Segment, b2Shape_GetSegment, b2_segmentShape>::call );
+	function( "b2Shape_GetChainSegment(shapeId)", &GetShape<b2ChainSegment, b2Shape_GetChainSegment, b2_chainSegmentShape>::call );
+	function( "b2Shape_GetCapsule(shapeId)", &GetShape<b2Capsule, b2Shape_GetCapsule, b2_capsuleShape>::call );
+	function( "b2Shape_GetPolygon(shapeId)", &GetShape<b2Polygon, b2Shape_GetPolygon, b2_polygonShape>::call );
 	function( "b2CreateChain(bodyId, def)", &createChain );
-	function( "b2Chain_SetAllSurfaceMaterials(chainId, material)",
-			  +[]( b2ChainId chainId, b2SurfaceMaterial material ) { b2Chain_SetAllSurfaceMaterials( chainId, &material ); } );
-	function( "b2Chain_SetSurfaceMaterial(chainId, material, segmentIndex)",
-			  +[]( b2ChainId chainId, b2SurfaceMaterial material, int index ) { b2Chain_SetSurfaceMaterial( chainId, &material, index ); } );
+	function( "b2Chain_GetSurfaceMaterial(chainId, segmentIndex)", &chainGetSurfaceMaterial );
+	function( "b2Chain_SetAllSurfaceMaterials(chainId, material)", &chainSetAllSurfaceMaterials );
+	function( "b2Chain_SetSurfaceMaterial(chainId, material, segmentIndex)", &chainSetSurfaceMaterial );
 	function( "b2Joint_GetConstraintTuning(jointId)", &jointGetConstraintTuning );
 	function( "b2DistanceJoint_GetSpringForceRange(jointId)", &distanceJointGetSpringForceRange );
+	function( "b2CreateDistanceJoint(worldId, def)",
+			  &CreateJoint<b2DistanceJointDef, b2CreateDistanceJoint, b2DefaultDistanceJointDef>::call );
+	function( "b2CreateFilterJoint(worldId, def)", &CreateJoint<b2FilterJointDef, b2CreateFilterJoint, b2DefaultFilterJointDef>::call );
+	function( "b2CreateMotorJoint(worldId, def)", &CreateJoint<b2MotorJointDef, b2CreateMotorJoint, b2DefaultMotorJointDef>::call );
+	function( "b2CreateMoverJoint(worldId, def)", &CreateJoint<b2MoverJointDef, b2CreateMoverJoint, b2DefaultMoverJointDef>::call );
+	function( "b2CreatePogoJoint(worldId, def)", &CreateJoint<b2PogoJointDef, b2CreatePogoJoint, b2DefaultPogoJointDef>::call );
+	function( "b2CreatePrismaticJoint(worldId, def)",
+			  &CreateJoint<b2PrismaticJointDef, b2CreatePrismaticJoint, b2DefaultPrismaticJointDef>::call );
+	function( "b2CreateRevoluteJoint(worldId, def)",
+			  &CreateJoint<b2RevoluteJointDef, b2CreateRevoluteJoint, b2DefaultRevoluteJointDef>::call );
+	function( "b2CreateWeldJoint(worldId, def)", &CreateJoint<b2WeldJointDef, b2CreateWeldJoint, b2DefaultWeldJointDef>::call );
+	function( "b2CreateWheelJoint(worldId, def)", &CreateJoint<b2WheelJointDef, b2CreateWheelJoint, b2DefaultWheelJointDef>::call );
 
-	function( "b2CreateDistanceJoint(worldId, def)", +[]( b2WorldId worldId, b2DistanceJointDef def ) {
-		const b2DistanceJointDef d = fixJointDef( def, b2DefaultDistanceJointDef().internalValue );
-		return b2CreateDistanceJoint( worldId, &d );
-	} );
-	function( "b2CreateFilterJoint(worldId, def)", +[]( b2WorldId worldId, b2FilterJointDef def ) {
-		const b2FilterJointDef d = fixJointDef( def, b2DefaultFilterJointDef().internalValue );
-		return b2CreateFilterJoint( worldId, &d );
-	} );
-	function( "b2CreateMotorJoint(worldId, def)", +[]( b2WorldId worldId, b2MotorJointDef def ) {
-		const b2MotorJointDef d = fixJointDef( def, b2DefaultMotorJointDef().internalValue );
-		return b2CreateMotorJoint( worldId, &d );
-	} );
-	function( "b2CreateMoverJoint(worldId, def)", +[]( b2WorldId worldId, b2MoverJointDef def ) {
-		const b2MoverJointDef d = fixJointDef( def, b2DefaultMoverJointDef().internalValue );
-		return b2CreateMoverJoint( worldId, &d );
-	} );
-	function( "b2CreatePogoJoint(worldId, def)", +[]( b2WorldId worldId, b2PogoJointDef def ) {
-		const b2PogoJointDef d = fixJointDef( def, b2DefaultPogoJointDef().internalValue );
-		return b2CreatePogoJoint( worldId, &d );
-	} );
-	function( "b2CreatePrismaticJoint(worldId, def)", +[]( b2WorldId worldId, b2PrismaticJointDef def ) {
-		const b2PrismaticJointDef d = fixJointDef( def, b2DefaultPrismaticJointDef().internalValue );
-		return b2CreatePrismaticJoint( worldId, &d );
-	} );
-	function( "b2CreateRevoluteJoint(worldId, def)", +[]( b2WorldId worldId, b2RevoluteJointDef def ) {
-		const b2RevoluteJointDef d = fixJointDef( def, b2DefaultRevoluteJointDef().internalValue );
-		return b2CreateRevoluteJoint( worldId, &d );
-	} );
-	function( "b2CreateWeldJoint(worldId, def)", +[]( b2WorldId worldId, b2WeldJointDef def ) {
-		const b2WeldJointDef d = fixJointDef( def, b2DefaultWeldJointDef().internalValue );
-		return b2CreateWeldJoint( worldId, &d );
-	} );
-	function( "b2CreateWheelJoint(worldId, def)", +[]( b2WorldId worldId, b2WheelJointDef def ) {
-		const b2WheelJointDef d = fixJointDef( def, b2DefaultWheelJointDef().internalValue );
-		return b2CreateWheelJoint( worldId, &d );
-	} );
+	// ---- boxes --------------------------------------------------------------------------------
+	function( "b2MakeSquare(halfWidth)", &makeSquare );
+	function( "b2MakeBox(halfWidth, halfHeight)", &makeBox );
+	function( "b2MakeRoundedBox(halfWidth, halfHeight, radius)", &makeRoundedBox );
+	function( "b2MakeOffsetBox(halfWidth, halfHeight, center, rotation)", &makeOffsetBox );
+	function( "b2MakeOffsetRoundedBox(halfWidth, halfHeight, center, rotation, radius)", &makeOffsetRoundedBox );
 
 	// ---- geometry -----------------------------------------------------------------------------
 	function( "b2ComputeHull(points)", &computeHull );
-	function( "b2ValidateHull(hull)", +[]( b2Hull hull ) { return b2ValidateHull( &hull ); } );
-	function( "b2MakePolygon(hull, radius)", +[]( b2Hull hull, float radius ) { return b2MakePolygon( &hull, radius ); } );
+	function( "b2ValidateHull(hull)", +[]( b2Hull hull ) {
+		return 3 <= hull.count && hull.count <= B2_MAX_POLYGON_VERTICES && b2ValidateHull( &hull );
+	} );
+	function( "b2MakePolygon(hull, radius)", +[]( b2Hull hull, float radius ) {
+		if ( !isHull( hull ) || !( ( b2IsValidFloat( radius ) && radius >= 0.0f ) || fail( e_argument ) ) )
+			return b2Polygon{};
+		return b2MakePolygon( &hull, radius );
+	} );
 	function( "b2MakeOffsetPolygon(hull, position, rotation)",
-			  +[]( b2Hull hull, b2Vec2 position, b2Rot rotation ) { return b2MakeOffsetPolygon( &hull, position, rotation ); } );
+			  +[]( b2Hull hull, b2Vec2 position, b2Rot rotation ) {
+				  if ( !isHull( hull ) )
+					  return b2Polygon{};
+				  return b2MakeOffsetPolygon( &hull, position, rotation );
+			  } );
 	function( "b2MakeOffsetRoundedPolygon(hull, position, rotation, radius)",
 			  +[]( b2Hull hull, b2Vec2 position, b2Rot rotation, float radius ) {
+				  if ( !isHull( hull ) || !( ( b2IsValidFloat( radius ) && radius >= 0.0f ) || fail( e_argument ) ) )
+					  return b2Polygon{};
 				  return b2MakeOffsetRoundedPolygon( &hull, position, rotation, radius );
 			  } );
 	function( "b2TransformPolygon(transform, polygon)",
-			  +[]( b2Transform transform, b2Polygon polygon ) { return b2TransformPolygon( transform, &polygon ); } );
+			  +[]( b2Transform transform, b2Polygon polygon ) {
+				  if ( !isPolygon( polygon ) )
+					  return b2Polygon{};
+				  return b2TransformPolygon( transform, &polygon );
+			  } );
 	function( "b2ComputeCircleMass(shape, density)", +[]( b2Circle shape, float density ) { return b2ComputeCircleMass( &shape, density ); } );
 	function( "b2ComputeCapsuleMass(shape, density)", +[]( b2Capsule shape, float density ) { return b2ComputeCapsuleMass( &shape, density ); } );
-	function( "b2ComputePolygonMass(shape, density)", +[]( b2Polygon shape, float density ) { return b2ComputePolygonMass( &shape, density ); } );
+	function( "b2ComputePolygonMass(shape, density)", +[]( b2Polygon shape, float density ) {
+				  if ( !isPolygon( shape ) )
+					  return decltype( b2ComputePolygonMass( &shape, density ) ){};
+				  return b2ComputePolygonMass( &shape, density );
+			  } );
 	function( "b2ComputeCircleBounds(shape, transform)",
 			  +[]( b2Circle shape, b2Transform transform ) { return b2ComputeCircleBounds( &shape, transform ); } );
 	function( "b2ComputeCapsuleBounds(shape, transform)",
 			  +[]( b2Capsule shape, b2Transform transform ) { return b2ComputeCapsuleBounds( &shape, transform ); } );
 	function( "b2ComputePolygonBounds(shape, transform)",
-			  +[]( b2Polygon shape, b2Transform transform ) { return b2ComputePolygonBounds( &shape, transform ); } );
+			  +[]( b2Polygon shape, b2Transform transform ) {
+				  if ( !isPolygon( shape ) )
+					  return decltype( b2ComputePolygonBounds( &shape, transform ) ){};
+				  return b2ComputePolygonBounds( &shape, transform );
+			  } );
 	function( "b2ComputeSegmentBounds(shape, transform)",
 			  +[]( b2Segment shape, b2Transform transform ) { return b2ComputeSegmentBounds( &shape, transform ); } );
 	function( "b2PointInCircle(shape, point)", +[]( b2Circle shape, b2Vec2 point ) { return b2PointInCircle( &shape, point ); } );
 	function( "b2PointInCapsule(shape, point)", +[]( b2Capsule shape, b2Vec2 point ) { return b2PointInCapsule( &shape, point ); } );
-	function( "b2PointInPolygon(shape, point)", +[]( b2Polygon shape, b2Vec2 point ) { return b2PointInPolygon( &shape, point ); } );
-	function( "b2CastRayCircle(shape, input)", +[]( b2Circle shape, b2RayCastInput input ) { return b2CastRayCircle( &shape, &input ); } );
-	function( "b2CastRayCapsule(shape, input)", +[]( b2Capsule shape, b2RayCastInput input ) { return b2CastRayCapsule( &shape, &input ); } );
+	function( "b2PointInPolygon(shape, point)", +[]( b2Polygon shape, b2Vec2 point ) {
+				  if ( !isPolygon( shape ) )
+					  return decltype( b2PointInPolygon( &shape, point ) ){};
+				  return b2PointInPolygon( &shape, point );
+			  } );
+	function( "b2CastRayCircle(shape, input)", +[]( b2Circle shape, b2RayCastInput input ) {
+				  return isRay( input ) ? b2CastRayCircle( &shape, &input ) : b2CastOutput{};
+			  } );
+	function( "b2CastRayCapsule(shape, input)", +[]( b2Capsule shape, b2RayCastInput input ) {
+				  return isRay( input ) ? b2CastRayCapsule( &shape, &input ) : b2CastOutput{};
+			  } );
 	function( "b2CastRaySegment(shape, input, oneSided)",
-			  +[]( b2Segment shape, b2RayCastInput input, bool oneSided ) { return b2CastRaySegment( &shape, &input, oneSided ); } );
-	function( "b2CastRayPolygon(shape, input)", +[]( b2Polygon shape, b2RayCastInput input ) { return b2CastRayPolygon( &shape, &input ); } );
-	function( "b2CastShapeCircle(shape, input)", +[]( b2Circle shape, b2ShapeCastInput input ) { return b2CastShapeCircle( &shape, &input ); } );
-	function( "b2CastShapeCapsule(shape, input)", +[]( b2Capsule shape, b2ShapeCastInput input ) { return b2CastShapeCapsule( &shape, &input ); } );
-	function( "b2CastShapeSegment(shape, input)", +[]( b2Segment shape, b2ShapeCastInput input ) { return b2CastShapeSegment( &shape, &input ); } );
-	function( "b2CastShapePolygon(shape, input)", +[]( b2Polygon shape, b2ShapeCastInput input ) { return b2CastShapePolygon( &shape, &input ); } );
+			  +[]( b2Segment shape, b2RayCastInput input, bool oneSided ) {
+				  return isRay( input ) ? b2CastRaySegment( &shape, &input, oneSided ) : b2CastOutput{};
+			  } );
+	function( "b2CastRayPolygon(shape, input)", +[]( b2Polygon shape, b2RayCastInput input ) {
+				  if ( !isPolygon( shape ) || !isRay( input ) )
+					  return decltype( b2CastRayPolygon( &shape, &input ) ){};
+				  return b2CastRayPolygon( &shape, &input );
+			  } );
+	function( "b2CastShapeCircle(shape, input)", +[]( b2Circle shape, b2ShapeCastInput input ) {
+				  if ( !isProxy( input.proxy ) )
+					  return b2CastOutput{};
+				  return b2CastShapeCircle( &shape, &input );
+			  } );
+	function( "b2CastShapeCapsule(shape, input)", +[]( b2Capsule shape, b2ShapeCastInput input ) {
+				  if ( !isProxy( input.proxy ) )
+					  return b2CastOutput{};
+				  return b2CastShapeCapsule( &shape, &input );
+			  } );
+	function( "b2CastShapeSegment(shape, input)", +[]( b2Segment shape, b2ShapeCastInput input ) {
+				  if ( !isProxy( input.proxy ) )
+					  return b2CastOutput{};
+				  return b2CastShapeSegment( &shape, &input );
+			  } );
+	function( "b2CastShapePolygon(shape, input)", +[]( b2Polygon shape, b2ShapeCastInput input ) {
+				  if ( !isPolygon( shape ) || !isProxy( input.proxy ) )
+					  return b2CastOutput{};
+				  return b2CastShapePolygon( &shape, &input );
+			  } );
 	function( "b2IsValidRay(input)", +[]( b2RayCastInput input ) { return b2IsValidRay( &input ); } );
 	function( "b2MakeProxy(points, radius)", &makeProxy );
 	function( "b2MakeOffsetProxy(points, radius, position, rotation)", &makeOffsetProxy );
 	function( "b2ComputeShapeDistance(input)", &computeShapeDistance );
-	function( "b2CastShape(input)", +[]( b2ShapeCastPairInput input ) { return b2CastShape( &input ); } );
+	function( "b2CastShape(input)", +[]( b2ShapeCastPairInput input ) {
+		if ( !isProxy( input.proxyA ) || !isProxy( input.proxyB ) )
+			return b2CastOutput{};
+		return b2CastShape( &input );
+	} );
 
 	// ---- dynamic tree ---------------------------------------------------------------------------
-	function( "b2CreateDynamicTree(proxyCapacity)", &createDynamicTree, allow_raw_pointers() );
-	function( "b2DestroyDynamicTree(tree)", &destroyDynamicTree, allow_raw_pointers() );
-	function( "b2CreateTreeProxy(tree, aabb, categoryBits, userData)", &createTreeProxy, allow_raw_pointers() );
-	function( "b2DestroyTreeProxy(tree, proxyId)", &destroyTreeProxy, allow_raw_pointers() );
-	function( "b2DynamicTree_MoveProxy(tree, proxyId, aabb)", &treeMoveProxy, allow_raw_pointers() );
-	function( "b2DynamicTree_SetCategoryBits(tree, proxyId, categoryBits)", &treeSetCategoryBits, allow_raw_pointers() );
-	function( "b2DynamicTree_GetCategoryBits(tree, proxyId)", &treeGetCategoryBits, allow_raw_pointers() );
-	function( "b2DynamicTree_GetHeight(tree)", &treeGetHeight, allow_raw_pointers() );
-	function( "b2DynamicTree_GetAreaRatio(tree)", &treeGetAreaRatio, allow_raw_pointers() );
-	function( "b2DynamicTree_GetRootBounds(tree)", &treeGetRootBounds, allow_raw_pointers() );
-	function( "b2DynamicTree_GetProxyCount(tree)", &treeGetProxyCount, allow_raw_pointers() );
-	function( "b2DynamicTree_GetUserData(tree, proxyId)", &treeGetUserData, allow_raw_pointers() );
-	function( "b2DynamicTree_GetProxyBounds(tree, proxyId)", &treeGetProxyBounds, allow_raw_pointers() );
-	function( "nilo_DynamicTree_OverlapAABB(out, tree, aabb, maskBits)", &treeOverlapAABB, allow_raw_pointers() );
+	function( "b2CreateDynamicTree(proxyCapacity)", &createDynamicTree );
+	function( "b2DestroyDynamicTree(tree)", &destroyDynamicTree );
+	function( "b2DynamicTree_IsValid(tree)", &treeIsValid );
+	function( "b2CreateTreeProxy(tree, aabb, categoryBits, userData)", &createTreeProxy );
+	function( "b2DestroyTreeProxy(tree, proxyId)", &destroyTreeProxy );
+	function( "b2DynamicTree_MoveProxy(tree, proxyId, aabb)", &treeMoveProxy );
+	function( "b2DynamicTree_SetCategoryBits(tree, proxyId, categoryBits)", &treeSetCategoryBits );
+	function( "b2DynamicTree_GetCategoryBits(tree, proxyId)", &treeGetCategoryBits );
+	function( "b2DynamicTree_GetHeight(tree)", &treeGetHeight );
+	function( "b2DynamicTree_GetAreaRatio(tree)", &treeGetAreaRatio );
+	function( "b2DynamicTree_GetRootBounds(tree)", &treeGetRootBounds );
+	function( "b2DynamicTree_GetProxyCount(tree)", &treeGetProxyCount );
+	function( "b2DynamicTree_GetUserData(tree, proxyId)", &treeGetUserData );
+	function( "b2DynamicTree_GetProxyBounds(tree, proxyId)", &treeGetProxyBounds );
+	function( "nilo_DynamicTree_OverlapAABB(out, tree, aabb, maskBits)", BATCH( treeOverlapAABB ) );
 
 	// ---- nilo: lists into caller arrays -------------------------------------------------------
-	function( "nilo_Body_GetShapes(out, bodyId)", &bodyGetShapes );
-	function( "nilo_Body_GetJoints(out, bodyId)", &bodyGetJoints );
-	function( "nilo_Chain_GetSegments(out, chainId)", &chainGetSegments );
-	function( "nilo_Shape_GetSensorData(out, shapeId)", &shapeGetSensorData );
-	function( "nilo_Body_GetContactData(outIds, outValues, bodyId)", &bodyGetContactData );
-	function( "nilo_Shape_GetContactData(outIds, outValues, shapeId)", &shapeGetContactData );
+	function( "nilo_Body_GetShapes(out, bodyId)", BATCH( bodyGetShapes ) );
+	function( "nilo_Body_GetJoints(out, bodyId)", BATCH( bodyGetJoints ) );
+	function( "nilo_Chain_GetSegments(out, chainId)", BATCH( chainGetSegments ) );
+	function( "nilo_Shape_GetSensorData(out, shapeId)", BATCH( shapeGetSensorData ) );
+	function( "nilo_Body_GetContactData(outIds, outValues, bodyId)", BATCH( bodyGetContactData ) );
+	function( "nilo_Shape_GetContactData(outIds, outValues, shapeId)", BATCH( shapeGetContactData ) );
 
 	// ---- nilo: batch bodies -----------------------------------------------------------------------
-	function( "nilo_Body_GetTransforms(out, ids)", &bodyGetTransforms );
-	function( "nilo_Body_GetVelocities(out, ids)", &bodyGetVelocities );
-	function( "nilo_Body_SetTransforms(ids, values)", &bodySetTransforms );
-	function( "nilo_Body_SetVelocities(ids, values, mode)", &bodySetVelocities );
-	function( "nilo_Body_ApplyForces(ids, values, wake)", &bodyApplyForces );
-	function( "nilo_Body_ApplyForcesToCenter(ids, values, wake)", &bodyApplyForcesToCenter );
-	function( "nilo_Body_ApplyLinearImpulses(ids, values, wake)", &bodyApplyLinearImpulses );
-	function( "nilo_Body_ApplyLinearImpulsesToCenter(ids, values, wake)", &bodyApplyLinearImpulsesToCenter );
-	function( "nilo_Body_ApplyTorques(ids, values, wake)", &bodyApplyTorques );
-	function( "nilo_Body_ApplyAngularImpulses(ids, values, wake)", &bodyApplyAngularImpulses );
-	function( "nilo_World_CreateBodies(outIds, worldId, def, transforms)", &worldCreateBodies );
-	function( "nilo_DestroyBodies(ids)", &destroyBodies );
-	function( "nilo_DestroyShapes(ids, updateBodyMass)", &destroyShapes );
-	function( "nilo_DestroyJoints(ids)", &destroyJoints );
-	function( "nilo_Body_CreateCircleShapes(outIds, bodyId, def, values)", &bodyCreateCircleShapes );
-	function( "nilo_Body_CreateCapsuleShapes(outIds, bodyId, def, values)", &bodyCreateCapsuleShapes );
-	function( "nilo_Body_CreateSegmentShapes(outIds, bodyId, def, values)", &bodyCreateSegmentShapes );
-	function( "nilo_Body_CreatePolygonShapes(outIds, bodyId, def, counts, vertices, radii)", &bodyCreatePolygonShapes );
+	function( "nilo_Body_GetTransforms(out, ids)", BATCH( bodyGetTransforms ) );
+	function( "nilo_Body_GetVelocities(out, ids)", BATCH( bodyGetVelocities ) );
+	function( "nilo_Body_SetTransforms(ids, values)", BATCH( bodySetTransforms ) );
+	function( "nilo_Body_SetVelocities(ids, values, mode)", BATCH( bodySetVelocities ) );
+	function( "nilo_Body_ApplyForces(ids, values, wake)", BATCH( bodyApplyForces ) );
+	function( "nilo_Body_ApplyForcesToCenter(ids, values, wake)", BATCH( bodyApplyForcesToCenter ) );
+	function( "nilo_Body_ApplyLinearImpulses(ids, values, wake)", BATCH( bodyApplyLinearImpulses ) );
+	function( "nilo_Body_ApplyLinearImpulsesToCenter(ids, values, wake)", BATCH( bodyApplyLinearImpulsesToCenter ) );
+	function( "nilo_Body_ApplyTorques(ids, values, wake)", BATCH( bodyApplyTorques ) );
+	function( "nilo_Body_ApplyAngularImpulses(ids, values, wake)", BATCH( bodyApplyAngularImpulses ) );
+	function( "nilo_World_CreateBodies(outIds, worldId, def, transforms)", BATCH( worldCreateBodies ) );
+	function( "nilo_DestroyBodies(ids)", BATCH( destroyBodies ) );
+	function( "nilo_DestroyShapes(ids, updateBodyMass)", BATCH( destroyShapes ) );
+	function( "nilo_DestroyJoints(ids)", BATCH( destroyJoints ) );
+	function( "nilo_Body_CreateCircleShapes(outIds, bodyId, def, values)", BATCH( bodyCreateCircleShapes ) );
+	function( "nilo_Body_CreateCapsuleShapes(outIds, bodyId, def, values)", BATCH( bodyCreateCapsuleShapes ) );
+	function( "nilo_Body_CreateSegmentShapes(outIds, bodyId, def, values)", BATCH( bodyCreateSegmentShapes ) );
+	function( "nilo_Body_CreatePolygonShapes(outIds, bodyId, def, counts, vertices, radii)", BATCH( bodyCreatePolygonShapes ) );
 
 	// ---- nilo: events ---------------------------------------------------------------------------
-	function( "nilo_World_GetEventCounts(out, worldId)", &worldGetEventCounts );
-	function( "nilo_World_GetContactBeginEvents(out, worldId)", &worldGetContactBeginEvents );
-	function( "nilo_World_GetContactEndEvents(out, worldId)", &worldGetContactEndEvents );
-	function( "nilo_World_GetContactHitEvents(outIds, outValues, worldId)", &worldGetContactHitEvents );
-	function( "nilo_World_GetSensorBeginEvents(out, worldId)", &worldGetSensorBeginEvents );
-	function( "nilo_World_GetSensorEndEvents(out, worldId)", &worldGetSensorEndEvents );
-	function( "nilo_World_GetJointEvents(out, worldId)", &worldGetJointEvents );
-	function( "nilo_World_GetBodyMoveEvents(outIds, outTransforms, worldId)", &worldGetBodyMoveEvents );
+	function( "nilo_World_GetEventCounts(out, worldId)", BATCH( worldGetEventCounts ) );
+	function( "nilo_World_GetContactBeginEvents(out, worldId)", BATCH( worldGetContactBeginEvents ) );
+	function( "nilo_World_GetContactEndEvents(out, worldId)", BATCH( worldGetContactEndEvents ) );
+	function( "nilo_World_GetContactHitEvents(outIds, outValues, worldId)", BATCH( worldGetContactHitEvents ) );
+	function( "nilo_World_GetSensorBeginEvents(out, worldId)", BATCH( worldGetSensorBeginEvents ) );
+	function( "nilo_World_GetSensorEndEvents(out, worldId)", BATCH( worldGetSensorEndEvents ) );
+	function( "nilo_World_GetJointEvents(out, worldId)", BATCH( worldGetJointEvents ) );
+	function( "nilo_World_GetBodyMoveEvents(outIds, outTransforms, worldId)", BATCH( worldGetBodyMoveEvents ) );
 
 	// ---- nilo: queries --------------------------------------------------------------------------
-	function( "nilo_World_OverlapAABB(out, worldId, aabb, filter)", &worldOverlapAABB );
-	function( "nilo_World_OverlapShape(out, worldId, proxy, filter)", &worldOverlapShape );
-	function( "nilo_World_CastRay(outIds, outValues, worldId, origin, translation, filter, closest)", &worldCastRay );
-	function( "nilo_World_CastShape(outIds, outValues, worldId, proxy, translation, filter, closest)", &worldCastShape );
+	function( "nilo_World_OverlapAABB(out, worldId, aabb, filter)", BATCH( worldOverlapAABB ) );
+	function( "nilo_World_OverlapShape(out, worldId, proxy, filter)", BATCH( worldOverlapShape ) );
+	function( "nilo_World_CastRay(outIds, outValues, worldId, origin, translation, filter, closest)", BATCH( worldCastRay ) );
+	function( "nilo_World_CastShape(outIds, outValues, worldId, proxy, translation, filter, closest)", BATCH( worldCastShape ) );
 
 	// ---- nilo: buoyancy and debug draw -------------------------------------------------------
-	function( "nilo_World_ApplyBuoyancy(worldId, aabb, input, timeStep)", &worldApplyBuoyancy );
-	function( "nilo_Body_ApplyBuoyancy(bodyId, input, timeStep)", &bodyApplyBuoyancy );
-	function( "nilo_World_Draw(out, worldId, options)", &worldDraw );
+	function( "nilo_World_ApplyBuoyancy(worldId, aabb, input, timeStep)", BATCH( worldApplyBuoyancy ) );
+	function( "nilo_Body_ApplyBuoyancy(bodyId, input, timeStep)", BATCH( bodyApplyBuoyancy ) );
+	function( "nilo_World_Draw(out, worldId, options)", BATCH( worldDraw ) );
 }

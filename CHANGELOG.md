@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.1
+
+Changes what a wrong call does; right calls step to the same bits.
+
+- A refused call throws a normal `Error` after it returns, and changes nothing. No error passes through Wasm frames and the Wasm stack is restored, so errors a caller catches no longer use up the module (in 0.1.0 each caught error used up some of the 64 KiB stack, which was gone after about 5,000).
+- Every id is checked in the same crossing: a null, destroyed or reused-slot id throws instead of trapping, hanging or acting on another object. Joint-type and shape-type functions check the type.
+- Inputs Box2D refuses throw with its text instead of printing a line and returning a null id. Inputs it would assert on (numbers that are not finite, limits out of order, zero-length segments, sub-step counts outside 1..64) throw too. Nothing is printed.
+- `b2DynamicTree` is an id, `{ index1, generation }`, not a class handle: no `delete()`, no `null`; proxy ids are checked against the tree. `b2DynamicTree_IsValid` is new.
+- Limits per instance, with `b2.host.setLimits`, `limits()` and `counts()`: 16 worlds, 65,536 bodies, 131,072 shapes, 65,536 joints, 64 trees, 262,144 tree proxies. Memory is 1 GiB at most (was 2 GiB) and starts at 4 MiB (was 16 MiB).
+- Box2D's assertions are on. A failed one, memory exhaustion or a stack overflow retires the instance: every later call throws a clear error, `b2.host.retired` says why. Each `Box2D()` call makes a separate instance.
+- `b2CreateChain` follows Box2D: two points at least (three for a loop), one material or one a segment.
+- Batches free scratch memory above 256 KiB after the call. `nilo_World_GetEventCounts` returns 7.
+- Each `.mjs` starts with a licence notice bundlers keep; `dist/LICENSE.txt` has the full texts.
+- `npm test` also runs `test/refusals.mjs`; `npm run test:native` and `npm run check:dist` are new; `build:debug` writes to `build/debug/`.
+- Cost on the 2,000-body pile: 0.36 ms a step (0.34 before; the assertions), 10 ns more per single call, 0.018 ms to read 2,000 transforms in one call (0.008 before).
+
 ## 0.1.0
 
 - Box2D v3.2.0 bindings: worlds, bodies, shapes (circle, capsule, segment, polygon, chain), all joint types, queries, contacts, events, geometry helpers and the dynamic tree.

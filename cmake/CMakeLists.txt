@@ -8,3 +8,6 @@ set(BOX2D_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(BOX2D_DOCS OFF CACHE BOOL "" FORCE)
 set(BOX2D_VALIDATE OFF CACHE BOOL "" FORCE)
 add_subdirectory(../vendor/box2d box2d)
+# Box2D's assertions stay on in the release build: a failed one traps (src/bindings.cpp's
+# onAssert) and the instance is retired, instead of going on with state it cannot trust.
+target_compile_definitions(box2d PRIVATE B2_ENABLE_ASSERT)

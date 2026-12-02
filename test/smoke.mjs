@@ -1,6 +1,7 @@
 // Smoke tests against dist/: every family of bindings, the nilo_* batches, and determinism.
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
+import { PILE_HASH } from './pileHash.mjs';
 
 const builds = {
 	'box2d.mjs': ( await import( '../dist/box2d.mjs' ) ).default,
@@ -8,8 +9,6 @@ const builds = {
 };
 
 let failures = 0;
-// Box2D v3.2.0's pile hash: the same natively (test/native/pile.c) on NEON and scalar builds.
-const EXPECTED_HASH = 'b8198620';
 async function test( name, fn )
 {
 	try
@@ -235,8 +234,7 @@ for ( const [ name, Box2D ] of Object.entries( builds ) )
 await test( 'both builds step to the same bits', () =>
 {
 	assert.equal( hashes[ 'box2d.mjs' ], hashes[ 'box2d.inline.mjs' ] );
-	// Box2D v3.2.0 on wasm (SIMD); a Box2D or toolchain change that moves this is a determinism change.
-	assert.equal( hashes[ 'box2d.mjs' ], EXPECTED_HASH );
+	assert.equal( hashes[ 'box2d.mjs' ], PILE_HASH );
 } );
 
 if ( failures ) process.exit( 1 );

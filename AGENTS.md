@@ -8,16 +8,27 @@
 ## Layout
 
 - `src/bindings.cpp`: hand-written embind bindings, the `nilo_*` batches, buoyancy and debug draw.
-- `scripts/build.mjs`: builds `dist/` (pins emsdk 6.0.2; retypes the emitted `.d.ts`).
+- `src/facade.js`: appended into the factory (`--post-js`). Wraps every binding: throws the error the C++ recorded, restores the Wasm stack, retires the instance after a trap. Adds `Module.host`.
+- `scripts/build.mjs`: builds `dist/` (pins emsdk 6.0.2; retypes the emitted `.d.ts`; prepends the licence notice).
 - `cmake/CMakeLists.txt`: builds Box2D as a subproject (its top-level build adds `-pthread`).
 - `dist/`: built outputs, committed. Rebuild after changing `src/`.
 - `test/smoke.mjs`: smoke tests and the determinism hash; `test/native/pile.c` gives the same hash natively.
+- `test/refusals.mjs`: what is refused and what that leaves behind (ids, arguments, limits, traps, memory).
 
 ## Commands
 
 ```bash
-npm run build   # emsdk 6.0.2 and tsc on PATH
-npm test
+npm run build        # emsdk 6.0.2 and tsc on PATH
+npm test             # against dist/
+npm run test:native  # the pile's hash on the host compiler
+npm run check:dist   # dist/ is what src/ builds
 ```
+
+## Rules for bindings
+
+- **Nothing throws under Wasm frames.** C++ never throws and never lets JS throw through it: it calls `fail( e_... )` and returns a default; `src/facade.js` throws after the call returns. Typed arrays and point lists cross through the `b2js*` `EM_JS` helpers, which catch and return -1. A new error needs an entry in `BindingError` and, at the same index, in `MESSAGES` (`src/facade.js`).
+- **Every id is checked.** Bind a Box2D function that takes an id with `CHECKED( fn )` (`CHECKED_JOINT( type, fn )` for a joint type's functions), or check with `ok( id )` in a wrapper. A wrapper also checks what Box2D would only assert on (`B2_ASSERT`, not `B2_CHECK_INPUT`): a failed assertion retires the instance.
+- **Everything that creates is counted.** Call `room( kind, count )` before creating bodies, shapes, joints, trees or proxies, and before allocating for them.
+- **Batches are registered with `BATCH( fn )`**, which frees scratch vectors above 256 KiB after the call, and return a number.
 
 A new binding that takes or returns `emscripten::val` emits as `any`: give it a type in `METHOD_TYPES` or `FIELD_TYPES` in `scripts/build.mjs` (the build fails on any `any` left).

@@ -9,7 +9,7 @@ Box2D is vendored unchanged (`vendor/box2d`, tag `v3.2.0`). The C API is bound a
 | `box2d.js` | Node, or bundlers that serve the `.wasm` |
 | `box2d.js/inline` | Browser and workers: the wasm is inlined, nothing else to serve |
 
-Single-threaded. A 2,000-body pile steps in about 0.3 ms per step (1/60 s, 4 substeps) on an Apple M5 Pro in Node.
+Single-threaded. A 2,000-body pile steps in about 0.36 ms per step (1/60 s, 4 substeps) on an Apple M5 Pro in Node. The Wasm is 638 KiB (756 KiB inlined); an instance starts with 4 MiB of memory.
 
 ## Quick start
 
@@ -33,12 +33,26 @@ b2.b2DestroyWorld(world);
 ## Conventions
 
 - **Math is plain arrays.** `b2Vec2` is `[x, y]`. `b2Rot` is `[c, s]` (cosine and sine of the angle). `b2Transform` is `{ p, q }`. `b2AABB` is `{ lowerBound, upperBound }`. Pure math (`b2MakeRot`, `b2Mul`, ...) is not bound; do it in JS.
-- **Ids are small objects.** `b2WorldId` is `{ index1, generation }`. Body, shape, joint and chain ids are `{ index1, world0, generation }`. `b2ContactId` adds `padding`.
+- **Ids are small objects.** `b2WorldId` is `{ index1, generation }`. Body, shape, joint and chain ids are `{ index1, world0, generation }`. `b2ContactId` adds `padding`. A dynamic tree is an id too: `b2DynamicTree` is `{ index1, generation }`, from `b2CreateDynamicTree`.
 - **Enums are numbers.** `b2_staticBody`, `b2_kinematicBody` and `b2_dynamicBody`; `b2_circleShape` through `b2_chainSegmentShape`; `b2_distanceJoint` through `b2_wheelJoint`.
 - **Definitions.** Start from `b2Default*Def()`, change fields, then pass it to `b2Create*`. Every field must be present. User data, callbacks and names are not bound; keep your own maps keyed by id.
 - **64-bit fields** (`categoryBits`, `maskBits`, `userMaterialId`) are `bigint`.
-- **Chains** take `b2ChainDef.points` as `[x, y][]` and `materials` as `b2SurfaceMaterial[]`.
+- **Chains** take `b2ChainDef.points` as `[x, y][]` and `materials` as `b2SurfaceMaterial[]` (one, or one a segment). An open chain needs `ghost1` and `ghost2`.
 - **Not bound:** world callbacks (custom filter, pre-solve, friction, restitution), recordings and replays, snapshots, `b2SetLengthUnitsPerMeter` (global state), timers, and pair-wise collide functions.
+
+## Errors, limits and instances
+
+Every call checks what it is given, in one crossing, and a call that is refused **throws a normal `Error` and changes nothing**:
+
+- **Ids.** A null, destroyed or reused-slot id, a joint or shape of another type, a tree proxy the tree does not hold. `b2Body_IsValid` and its siblings (`b2World_`, `b2Shape_`, `b2Joint_`, `b2Chain_`, `b2Contact_`, `b2DynamicTree_IsValid`) answer without throwing. In a packed id array of a batch, an id that is not valid is skipped by writes and reads as NaN.
+- **Arguments.** What Box2D refuses (`Box2D refused it: b2IsValidPos( def->position ) in b2CreateBody`) and what it would assert on: a number that is not finite, limits out of order, a zero-length segment, `b2MakeBox(0, 1)`, a step with a sub-step count outside 1..64. Short or wrongly typed arrays throw a `RangeError` or an `Error`.
+- **Limits.** Each instance holds at most 16 worlds, 65,536 bodies, 131,072 shapes, 65,536 joints, 64 trees and 262,144 tree proxies (about 116 MiB when full); a call that would pass one throws and creates nothing. Change them with `b2.host.setLimits({ bodies: 4096, ... })`; read `b2.host.limits()` and `b2.host.counts()`.
+
+Errors a caller catches leave nothing behind: no error passes through Wasm frames, and the Wasm stack is restored.
+
+**A trap retires the instance.** A failed Box2D assertion (they are on in this build), memory exhaustion (1 GiB at most) or a stack overflow means Box2D's state can no longer be trusted. The call throws an `Error` that says why, `b2.host.retired` is set, and every later call on that instance throws. Call `Box2D()` again for a new instance: **each call makes a separate instance with memory of its own**, and dropping an instance frees everything in it without a call. Give each tenant (each game world, say) its own instance.
+
+`b2.host` is for the embedding page or runtime. Do not hand it to code you do not trust; the rest of the module is safe to.
 
 ## Batches (`nilo_*`)
 
@@ -65,7 +79,7 @@ Each batch call crosses the boundary once and fills or reads typed arrays the ca
 | `nilo_DestroyBodies(ids)`, `nilo_DestroyShapes(ids, updateBodyMass)`, `nilo_DestroyJoints(ids)` | invalid ids skipped |
 | `nilo_Body_GetShapes` / `GetJoints`, `nilo_Chain_GetSegments`, `nilo_Shape_GetSensorData(out, id)` | id triples |
 | `nilo_Body_GetContactData` / `nilo_Shape_GetContactData(outIds, outValues, id)` | 9 ints (shape A, shape B, contact) and `NILO_CONTACT_STRIDE` (24) floats per contact |
-| `nilo_World_GetEventCounts(out, worldId)` | 7 counts: contact begin, end, hit, sensor begin, end, joint, body move |
+| `nilo_World_GetEventCounts(out, worldId)` | 7 counts: contact begin, end, hit, sensor begin, end, joint, body move. Returns 7 |
 | `nilo_World_GetContactBeginEvents` / `EndEvents(out, worldId)` | 9 ints per event |
 | `nilo_World_GetContactHitEvents(outIds, outValues, worldId)` | 9 ints and 5 floats (point, normal, approach speed) |
 | `nilo_World_GetSensorBeginEvents` / `EndEvents(out, worldId)` | 6 ints: sensor shape, visitor shape |
@@ -95,7 +109,7 @@ Each batch call crosses the boundary once and fills or reads typed arrays the ca
 
 ## Determinism
 
-Box2D v3 is deterministic across platforms. `test/smoke.mjs` steps a 2,000-body pile for 600 steps and requires the hash of every final transform to match a fixed value. `test/native/pile.c` gives the same hash natively, on NEON and on scalar builds. Moving the Box2D tag or the toolchain changes simulation results.
+Box2D v3 is deterministic across platforms. `test/smoke.mjs` steps a 2,000-body pile for 600 steps and requires the hash of every final transform to match a fixed value (`test/pileHash.mjs`). `npm run test:native` builds `test/native/pile.c` with the host compiler and requires the same hash; it gives it on NEON and on scalar builds. Moving the Box2D tag or the toolchain changes simulation results.
 
 ## Building
 
@@ -105,8 +119,14 @@ Prerequisites: [emsdk](https://emscripten.org/docs/getting_started/downloads.htm
 git clone --recurse-submodules https://github.com/nilo-technologies/box2d.js
 cd box2d.js
 source /path/to/emsdk/emsdk_env.sh
-npm run build   # dist/: box2d.mjs, box2d.wasm, box2d.inline.mjs, box2d.d.ts
-npm test
+npm run build        # dist/: box2d.mjs, box2d.wasm, box2d.inline.mjs, box2d.d.ts, LICENSE.txt
+npm test             # test/smoke.mjs and test/refusals.mjs against dist/; needs no toolchain
+npm run test:native  # the pile's hash on the host compiler
+npm run check:dist   # rebuilds and fails when dist/ is not what src/ builds
 ```
 
-`dist/` is committed: rebuild it after changing `src/`.
+`dist/` is committed and builds byte for byte: rebuild it after changing `src/`. `npm run build:debug` writes an unoptimized build with assertions to `build/debug/`, never to `dist/`.
+
+## Licence
+
+MIT (`LICENSE`). The builds link Box2D (MIT, © 2022 Erin Catto) and the Emscripten runtime and musl libc (MIT): each `.mjs` starts with a `/*!` notice that bundlers keep, and `dist/LICENSE.txt` (from `THIRD-PARTY-NOTICES.md`) has the full texts. Ship that file, or the notice, with anything that ships the builds.
