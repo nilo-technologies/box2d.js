@@ -9,7 +9,7 @@ Box2D is vendored unchanged (`vendor/box2d`, tag `v3.2.0`). The C API is bound a
 | `box2d.js` | Node, or bundlers that serve the `.wasm` |
 | `box2d.js/inline` | Browser and workers: the wasm is inlined, nothing else to serve |
 
-Single-threaded. A 2,000-body pile steps in about 0.36 ms per step (1/60 s, 4 substeps) on an Apple M5 Pro in Node. The Wasm is 638 KiB (756 KiB inlined); an instance starts with 4 MiB of memory.
+Single-threaded. A 2,000-body pile steps in about 0.36 ms per step (1/60 s, 4 substeps) on an Apple M5 Pro in Node. The Wasm is 641 KiB (760 KiB inlined); an instance starts with 4 MiB of memory.
 
 ## Quick start
 
@@ -61,6 +61,7 @@ Each batch call crosses the boundary once and fills or reads typed arrays the ca
 - **Ids** pack into an `Int32Array` as `(index1, world0, generation)` triples.
 - **Out arrays come first.**
 - **Partial reads.** A read that can find more records than fit writes what fits and returns the total, so the caller can grow its arrays and call again.
+- **Creates are all or nothing.** A batch that creates bodies or shapes makes all of them, or throws and leaves none.
 
 | Call | Layout |
 |---|---|

@@ -513,8 +513,12 @@ bool isHull( const b2Hull& hull )
 
 bool isProxy( const b2ShapeProxy& proxy )
 {
-	return ( 1 <= proxy.count && proxy.count <= B2_MAX_POLYGON_VERTICES && b2IsValidFloat( proxy.radius ) && proxy.radius >= 0.0f ) ||
-		   fail( e_argument );
+	if ( !( 1 <= proxy.count && proxy.count <= B2_MAX_POLYGON_VERTICES && b2IsValidFloat( proxy.radius ) && proxy.radius >= 0.0f ) )
+		return fail( e_argument );
+	for ( int i = 0; i < proxy.count; ++i )
+		if ( !b2IsValidVec2( proxy.points[i] ) )
+			return fail( e_argument );
+	return true;
 }
 
 bool isPolygon( const b2Polygon& polygon )
@@ -977,6 +981,13 @@ int worldCreateBodies( val outIds, b2WorldId worldId, b2BodyDef def, val transfo
 		d.position = b2Vec2{ t[0], t[1] };
 		d.rotation = b2Rot{ t[2], t[3] };
 		putId( g_outInts.data() + 3 * i, b2CreateBody( worldId, &d ) );
+		// All or nothing: when Box2D refuses one, those made before it go.
+		if ( g_state.error != e_none )
+		{
+			for ( size_t made = 0; made < i; ++made )
+				b2DestroyBody( idAt<b2BodyId>( g_outInts.data() + 3 * made ) );
+			return 0;
+		}
 	}
 	writeArray( outIds, g_outInts.data(), g_outInts.size() );
 	return (int)n;
@@ -1023,7 +1034,23 @@ int destroyJoints( val ids )
 
 // ---- batch shapes on one body -----------------------------------------------------------------
 
-template <typename Make> int createShapes( val& outIds, const val& values, size_t stride, Make make )
+// A shape batch creates all it is asked for, or nothing: when one is refused (the call's error),
+// the `made` shapes before it are destroyed.
+int undoShapes( b2BodyId bodyId, size_t made, bool updateBodyMass )
+{
+	for ( size_t i = 0; i < made; ++i )
+	{
+		const b2ShapeId id = idAt<b2ShapeId>( g_outInts.data() + 3 * i );
+		if ( b2Shape_IsValid( id ) )
+			b2DestroyShape( id, false );
+	}
+	if ( updateBodyMass )
+		b2Body_UpdateMassFromShapes( bodyId );
+	return 0;
+}
+
+template <typename Make>
+int createShapes( val& outIds, b2BodyId bodyId, const b2ShapeDef& def, const val& values, size_t stride, Make make )
 {
 	readArray( values, g_floats );
 	const size_t n = g_floats.size() / stride;
@@ -1033,7 +1060,11 @@ template <typename Make> int createShapes( val& outIds, const val& values, size_
 		return failed( e_outLength );
 	g_outInts.resize( 3 * n );
 	for ( size_t i = 0; i < n; ++i )
+	{
 		putId( g_outInts.data() + 3 * i, make( g_floats.data() + stride * i ) );
+		if ( g_state.error != e_none )
+			return undoShapes( bodyId, i, def.updateBodyMass );
+	}
 	writeArray( outIds, g_outInts.data(), g_outInts.size() );
 	return (int)n;
 }
@@ -1044,7 +1075,7 @@ int bodyCreateCircleShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val val
 	if ( !ok( bodyId ) )
 		return 0;
 	const b2ShapeDef d = fixShapeDef( def );
-	return createShapes( outIds, values, 3, [&]( const float* v ) {
+	return createShapes( outIds, bodyId, d, values, 3, [&]( const float* v ) {
 		const b2Circle c = { { v[0], v[1] }, v[2] };
 		return b2CreateCircleShape( bodyId, &d, &c );
 	} );
@@ -1056,7 +1087,7 @@ int bodyCreateCapsuleShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val va
 	if ( !ok( bodyId ) )
 		return 0;
 	const b2ShapeDef d = fixShapeDef( def );
-	return createShapes( outIds, values, 5, [&]( const float* v ) {
+	return createShapes( outIds, bodyId, d, values, 5, [&]( const float* v ) {
 		const b2Capsule c = { { v[0], v[1] }, { v[2], v[3] }, v[4] };
 		return b2CreateCapsuleShape( bodyId, &d, &c );
 	} );
@@ -1068,8 +1099,11 @@ int bodyCreateSegmentShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val va
 	if ( !ok( bodyId ) )
 		return 0;
 	const b2ShapeDef d = fixShapeDef( def );
-	return createShapes( outIds, values, 4, [&]( const float* v ) {
+	return createShapes( outIds, bodyId, d, values, 4, [&]( const float* v ) {
 		const b2Segment s = { { v[0], v[1] }, { v[2], v[3] } };
+		// Box2D asserts on a segment shorter than its linear slop.
+		if ( !apart( s.point1, s.point2 ) )
+			return b2_nullShapeId;
 		return b2CreateSegmentShape( bodyId, &d, &s );
 	} );
 }
@@ -1113,6 +1147,8 @@ int bodyCreatePolygonShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val co
 			id = b2CreatePolygonShape( bodyId, &d, &polygon );
 		}
 		putId( g_outInts.data() + 3 * i, id );
+		if ( g_state.error != e_none )
+			return undoShapes( bodyId, i, d.updateBodyMass );
 	}
 	writeArray( outIds, g_outInts.data(), g_outInts.size() );
 	return (int)n;
@@ -1614,7 +1650,7 @@ b2ShapeProxy makeOffsetProxy( val points, float radius, b2Vec2 position, b2Rot r
 
 b2DistanceOutput computeShapeDistance( b2DistanceInput input )
 {
-	if ( !isProxy( input.proxyA ) || !isProxy( input.proxyB ) )
+	if ( !isProxy( input.proxyA ) || !isProxy( input.proxyB ) || !ok( input.transform ) )
 		return b2DistanceOutput{};
 	b2SimplexCache cache = {};
 	return b2ComputeShapeDistance( &input, &cache, nullptr, 0 );
@@ -3198,7 +3234,8 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2MakeOffsetProxy(points, radius, position, rotation)", &makeOffsetProxy );
 	function( "b2ComputeShapeDistance(input)", &computeShapeDistance );
 	function( "b2CastShape(input)", +[]( b2ShapeCastPairInput input ) {
-		if ( !isProxy( input.proxyA ) || !isProxy( input.proxyB ) )
+		if ( !isProxy( input.proxyA ) || !isProxy( input.proxyB ) || !ok( input.transform ) || !ok( input.translationB ) ||
+			 !ok( input.maxFraction ) )
 			return b2CastOutput{};
 		return b2CastShape( &input );
 	} );

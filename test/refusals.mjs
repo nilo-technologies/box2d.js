@@ -217,6 +217,25 @@ await test( 'inputs Box2D would assert on are refused, with nothing printed', as
 		[ () => b2.nilo_Body_GetTransforms( new Float32Array( 4 ), new Int32Array( 4 ) ), /multiple of 3/ ],
 	] ) refuses( call, pattern );
 
+	// A batch Box2D refuses part of creates nothing: no body or shape is left that the caller has no id of.
+	const before = b2.host.counts();
+	const mixed = unitTransforms( 3 );
+	mixed[ 4 ] = NaN;
+	refuses( () => b2.nilo_World_CreateBodies( new Int32Array( 9 ), world, def, mixed ), /Box2D refused it/ );
+	refuses( () => b2.nilo_Body_CreateCircleShapes( new Int32Array( 6 ), body, b2.b2DefaultShapeDef(), new Float32Array( [ 0, 0, 1, 0, 0, -1 ] ) ), /Box2D refused it/ );
+	refuses( () => b2.nilo_Body_CreateSegmentShapes( new Int32Array( 6 ), body, b2.b2DefaultShapeDef(), new Float32Array( [ 0, 0, 1, 0, 2, 2, 2, 2 ] ) ), /argument/ );
+	refuses( () => b2.nilo_Body_CreatePolygonShapes( new Int32Array( 6 ), body, b2.b2DefaultShapeDef(), new Int32Array( [ 3, 3 ] ), new Float32Array( [ 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1 ] ), new Float32Array( [ 0, NaN ] ) ), /Box2D refused it/ );
+	assert.deepEqual( b2.host.counts(), before );
+	const mass = b2.b2Body_GetMass( body );
+	assert.ok( Math.abs( mass - 1 ) < 1e-6, `${mass}` );
+	// A proxy or a pose that is not finite, where Box2D would assert on what it computes from it.
+	const proxy = b2.b2MakeProxy( [ [ 0, 0 ], [ 1, 0 ], [ 0, 1 ] ], 0 );
+	const broken = { ...proxy, points: proxy.points.map( ( point, index ) => ( index === 1 ? [ NaN, 0 ] : point ) ) };
+	const identity = { p: [ 0, 0 ], q: UNIT };
+	refuses( () => b2.b2ComputeShapeDistance( { proxyA: broken, proxyB: proxy, transform: identity, useRadii: false } ), /argument/ );
+	refuses( () => b2.b2ComputeShapeDistance( { proxyA: proxy, proxyB: proxy, transform: { p: [ NaN, 0 ], q: UNIT }, useRadii: false } ), /argument/ );
+	refuses( () => b2.nilo_World_OverlapShape( new Int32Array( 3 ), world, broken, b2.b2DefaultQueryFilter() ), /argument/ );
+
 	// A chain's segments go with their chain.
 	const made = b2.b2CreateChain( body, { ...chain, points: LINE, ghost1: [ -1, 0 ], ghost2: [ 4, 0 ] } );
 	assert.equal( b2.b2Chain_GetSegmentCount( made ), 3 );

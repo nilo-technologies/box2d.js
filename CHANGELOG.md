@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- A batch that creates (`nilo_World_CreateBodies`, `nilo_Body_Create*Shapes`) creates all it is asked for or nothing: when one is refused, those made before it in the call are destroyed, so nothing is left that the caller has no id of.
+- `nilo_Body_CreateSegmentShapes` refuses a zero-length segment, and `b2ComputeShapeDistance`, `b2CastShape` and the proxy queries refuse a proxy point or pose that is not finite; each stopped the instance through a Box2D assertion.
+
 ## 0.1.2
 
 - A world id is valid only for a world the instance created and has not destroyed. Before the first `b2CreateWorld`, Box2D takes `{ index1: 1, generation: 0 }` for a live world (its slots start zeroed): 0.1.1 passed that id on, and a step with it stopped the instance.
