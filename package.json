@@ -1,0 +1,37 @@
+{
+  "name": "box2d.js",
+  "version": "0.1.0",
+  "description": "WebAssembly bindings for Box2D v3, Erin Catto's 2D physics engine, shaped like box3d.js",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/box2d.d.ts",
+      "import": "./dist/box2d.mjs"
+    },
+    "./inline": {
+      "types": "./dist/box2d.d.ts",
+      "import": "./dist/box2d.inline.mjs"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE-box2d"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:debug": "node scripts/build.mjs --debug",
+    "test": "node test/smoke.mjs"
+  },
+  "keywords": [
+    "box2d",
+    "physics",
+    "wasm",
+    "webassembly",
+    "emscripten"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nilo-technologies/box2d.js.git"
+  }
+}
