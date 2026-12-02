@@ -122,6 +122,22 @@ EM_JS( int, b2jsArrayLength, ( EM_VAL handle ), {
 	}
 } );
 
+// A world's filter and pre-solve callbacks are JS functions that src/facade.js keeps
+// (b2jsHooks): it catches what they throw and rethrows it when the step has returned.
+EM_JS( int, b2jsCustomFilter, ( int world0, int a1, int aGeneration, int b1, int bGeneration ), {
+	return b2jsHooks.filter( world0, a1, aGeneration, b1, bGeneration );
+} );
+EM_JS( int, b2jsPreSolve,
+	   ( int world0, int a1, int aGeneration, int b1, int bGeneration, float px, float py, float nx, float ny ), {
+		   return b2jsHooks.preSolve( world0, a1, aGeneration, b1, bGeneration, px, py, nx, ny );
+	   } );
+
+// Read by Box2D's pair test (cmake/pair_filter.h): the filter modes of the world being stepped.
+extern "C"
+{
+int b2jsFilterModes = 0;
+}
+
 namespace
 {
 // ---- errors -----------------------------------------------------------------------------------
@@ -2042,6 +2058,159 @@ bool contactIsValid( b2ContactId id ) { return b2Contact_IsValid( id ); }
 
 // ---- worlds -----------------------------------------------------------------------------------
 
+// ---- manifolds --------------------------------------------------------------------------------
+// Box2D's pure manifold functions: shape A, shape B and B's transform in A's frame give the
+// contact normal and points in A's frame. What Box2D asserts on is an argument error here.
+
+bool finite( b2Vec2 v )
+{
+	return b2IsValidVec2( v );
+}
+bool spans( b2Vec2 a, b2Vec2 b )
+{
+	return finite( a ) && finite( b ) && b2DistanceSquared( a, b ) > FLT_EPSILON;
+}
+bool collides( const b2Circle& c )
+{
+	return finite( c.center ) && b2IsValidFloat( c.radius ) && c.radius >= 0.0f;
+}
+// A capsule or a segment needs two ends apart; one whose ends meet is a circle.
+bool collides( const b2Capsule& c )
+{
+	return spans( c.center1, c.center2 ) && b2IsValidFloat( c.radius ) && c.radius >= 0.0f;
+}
+bool collides( const b2Segment& s )
+{
+	return spans( s.point1, s.point2 );
+}
+bool collides( const b2Polygon& p )
+{
+	if ( !( 1 <= p.count && p.count <= B2_MAX_POLYGON_VERTICES && b2IsValidFloat( p.radius ) && p.radius >= 0.0f ) )
+		return false;
+	for ( int i = 0; i < p.count; ++i )
+		if ( !finite( p.vertices[i] ) || !finite( p.normals[i] ) )
+			return false;
+	return finite( p.centroid );
+}
+
+template <typename A, typename B, b2LocalManifold ( *Collide )( const A*, const B*, b2Transform )> struct Manifold
+{
+	static b2LocalManifold call( A shapeA, B shapeB, b2Transform xf )
+	{
+		if ( !collides( shapeA ) || !collides( shapeB ) || !b2IsValidTransform( xf ) )
+		{
+			fail( e_argument );
+			return b2LocalManifold{};
+		}
+		return Collide( &shapeA, &shapeB, xf );
+	}
+};
+
+val localManifoldPoints( const b2LocalManifold& m )
+{
+	val array = val::array();
+	for ( int i = 0; i < m.pointCount; ++i )
+		array.call<void>( "push", val( m.points[i] ) );
+	return array;
+}
+// A manifold is only ever read from Box2D; one passed in keeps no points.
+void setLocalManifoldPoints( b2LocalManifold&, val ) {}
+
+// ---- surface mixing ---------------------------------------------------------------------------
+// Box2D mixes two surfaces' friction as sqrt(a * b) and their restitution as the larger. A world
+// with nilo_World_EnableSurfaceMixing reads how to mix from the two b2SurfaceMaterial.userMaterialId:
+//   bits 0-2   friction mode       bits 8-23   friction priority
+//   bits 3-5   restitution mode    bits 24-39  restitution priority
+// Modes: 0 average, 1 geometric mean, 2 product, 3 smaller, 4 larger (5-7 as 4). The side with
+// the higher priority gives the mode; with equal priorities the larger mode does.
+
+int mixMode( uint64_t idA, uint64_t idB, int modeShift, int priorityShift )
+{
+	const int modeA = (int)( ( idA >> modeShift ) & 7 );
+	const int modeB = (int)( ( idB >> modeShift ) & 7 );
+	const uint32_t priorityA = (uint32_t)( ( idA >> priorityShift ) & 0xffff );
+	const uint32_t priorityB = (uint32_t)( ( idB >> priorityShift ) & 0xffff );
+	return priorityA > priorityB ? modeA : priorityB > priorityA ? modeB : std::max( modeA, modeB );
+}
+
+float mix( int mode, float a, float b )
+{
+	switch ( mode )
+	{
+		case 0:
+			return 0.5f * ( a + b );
+		case 1:
+			return sqrtf( a * b );
+		case 2:
+			return a * b;
+		case 3:
+			return a < b ? a : b;
+		default:
+			return a > b ? a : b;
+	}
+}
+
+float mixFriction( float frictionA, uint64_t idA, float frictionB, uint64_t idB )
+{
+	return mix( mixMode( idA, idB, 0, 8 ), frictionA, frictionB );
+}
+
+float mixRestitution( float restitutionA, uint64_t idA, float restitutionB, uint64_t idB )
+{
+	return mix( mixMode( idA, idB, 3, 24 ), restitutionA, restitutionB );
+}
+
+void worldEnableSurfaceMixing( b2WorldId id, bool flag )
+{
+	if ( !ok( id ) )
+		return;
+	b2World_SetFrictionCallback( id, flag ? mixFriction : nullptr );
+	b2World_SetRestitutionCallback( id, flag ? mixRestitution : nullptr );
+}
+
+// ---- contact filter modes ---------------------------------------------------------------------
+// By world slot: bit 0 either, bit 1 isolate groups (cmake/pair_filter.h).
+uint8_t g_filterModes[B2_MAX_WORLDS] = {};
+
+void worldSetContactFilterModes( b2WorldId id, bool either, bool isolateGroups )
+{
+	if ( ok( id ) )
+		g_filterModes[id.index1 - 1] = (uint8_t)( ( either ? 1 : 0 ) | ( isolateGroups ? 2 : 0 ) );
+}
+
+// ---- callbacks into JS ------------------------------------------------------------------------
+
+bool onCustomFilter( b2ShapeId a, b2ShapeId b, void* )
+{
+	return b2jsCustomFilter( a.world0, a.index1, a.generation, b.index1, b.generation ) != 0;
+}
+
+// The callback gets the first contact point, in world space, and the normal from A to B. When
+// it answers false the contact is off for this step.
+void onPreSolve( b2ShapeId a, b2ShapeId b, b2Manifold* manifold, void* )
+{
+	if ( manifold->pointCount <= 0 )
+		return;
+	const b2Vec2 center = b2Body_GetWorldCenter( b2Shape_GetBody( a ) );
+	const b2Vec2 point = b2Add( center, manifold->points[0].anchorA );
+	if ( b2jsPreSolve( a.world0, a.index1, a.generation, b.index1, b.generation, point.x, point.y, manifold->normal.x,
+					   manifold->normal.y ) == 0 )
+		manifold->pointCount = 0;
+}
+
+// src/facade.js keeps the function and passes whether there is one.
+void worldSetCustomFilterCallback( b2WorldId id, val enabled )
+{
+	if ( ok( id ) )
+		b2World_SetCustomFilterCallback( id, enabled.isTrue() ? onCustomFilter : nullptr, nullptr );
+}
+
+void worldSetPreSolveCallback( b2WorldId id, val enabled )
+{
+	if ( ok( id ) )
+		b2World_SetPreSolveCallback( id, enabled.isTrue() ? onPreSolve : nullptr, nullptr, nullptr );
+}
+
 b2WorldId createWorld( b2WorldDef def )
 {
 	if ( !room( k_worlds, 1 ) )
@@ -2054,6 +2223,7 @@ b2WorldId createWorld( b2WorldDef def )
 		fail( e_worldCapacity );
 		return b2_nullWorldId;
 	}
+	g_filterModes[id.index1 - 1] = 0;
 	g_worlds.push_back( id );
 	return id;
 }
@@ -2079,7 +2249,9 @@ void worldStep( b2WorldId id, float timeStep, int subStepCount )
 		fail( e_argument );
 		return;
 	}
+	b2jsFilterModes = g_filterModes[id.index1 - 1];
 	b2World_Step( id, timeStep, subStepCount );
+	b2jsFilterModes = 0;
 }
 
 void worldExplode( b2WorldId id, b2ExplosionDef def )
@@ -2501,6 +2673,14 @@ EMSCRIPTEN_BINDINGS( box2d )
 		.field( "rollingImpulse", &b2Manifold::rollingImpulse )
 		.field( "points", &manifoldPoints, &setManifoldPoints )
 		.field( "pointCount", &b2Manifold::pointCount );
+	value_object<b2LocalManifoldPoint>( "b2LocalManifoldPoint" )
+		.field( "point", &b2LocalManifoldPoint::point )
+		.field( "separation", &b2LocalManifoldPoint::separation )
+		.field( "id", &b2LocalManifoldPoint::id );
+	value_object<b2LocalManifold>( "b2LocalManifold" )
+		.field( "normal", &b2LocalManifold::normal )
+		.field( "points", &localManifoldPoints, &setLocalManifoldPoints )
+		.field( "pointCount", &b2LocalManifold::pointCount );
 	value_object<b2ContactData>( "b2ContactData" )
 		.field( "contactId", &b2ContactData::contactId )
 		.field( "shapeIdA", &b2ContactData::shapeIdA )
@@ -3094,6 +3274,10 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2CreateWorld(def)", &createWorld );
 	function( "b2DestroyWorld(worldId)", &destroyWorld );
 	function( "b2World_Step(worldId, timeStep, subStepCount)", &worldStep );
+	function( "nilo_World_EnableSurfaceMixing(worldId, flag)", &worldEnableSurfaceMixing );
+	function( "nilo_World_SetContactFilterModes(worldId, either, isolateGroups)", &worldSetContactFilterModes );
+	function( "nilo_World_SetCustomFilterCallback(worldId, callback)", &worldSetCustomFilterCallback );
+	function( "nilo_World_SetPreSolveCallback(worldId, callback)", &worldSetPreSolveCallback );
 	function( "b2World_Explode(worldId, def)", &worldExplode );
 	function( "b2World_CastMover(worldId, mover, translation, filter)", &worldCastMover );
 	function( "b2World_GetContactTuning(worldId)", &worldGetContactTuning );
@@ -3239,6 +3423,17 @@ EMSCRIPTEN_BINDINGS( box2d )
 			return b2CastOutput{};
 		return b2CastShape( &input );
 	} );
+
+	// ---- manifolds ------------------------------------------------------------------------------
+	function( "b2CollideCircles(circleA, circleB, xf)", &Manifold<b2Circle, b2Circle, b2CollideCircles>::call );
+	function( "b2CollideCapsuleAndCircle(capsuleA, circleB, xf)", &Manifold<b2Capsule, b2Circle, b2CollideCapsuleAndCircle>::call );
+	function( "b2CollideSegmentAndCircle(segmentA, circleB, xf)", &Manifold<b2Segment, b2Circle, b2CollideSegmentAndCircle>::call );
+	function( "b2CollidePolygonAndCircle(polygonA, circleB, xf)", &Manifold<b2Polygon, b2Circle, b2CollidePolygonAndCircle>::call );
+	function( "b2CollideCapsules(capsuleA, capsuleB, xf)", &Manifold<b2Capsule, b2Capsule, b2CollideCapsules>::call );
+	function( "b2CollideSegmentAndCapsule(segmentA, capsuleB, xf)", &Manifold<b2Segment, b2Capsule, b2CollideSegmentAndCapsule>::call );
+	function( "b2CollidePolygonAndCapsule(polygonA, capsuleB, xf)", &Manifold<b2Polygon, b2Capsule, b2CollidePolygonAndCapsule>::call );
+	function( "b2CollidePolygons(polygonA, polygonB, xf)", &Manifold<b2Polygon, b2Polygon, b2CollidePolygons>::call );
+	function( "b2CollideSegmentAndPolygon(segmentA, polygonB, xf)", &Manifold<b2Segment, b2Polygon, b2CollideSegmentAndPolygon>::call );
 
 	// ---- dynamic tree ---------------------------------------------------------------------------
 	function( "b2CreateDynamicTree(proxyCapacity)", &createDynamicTree );

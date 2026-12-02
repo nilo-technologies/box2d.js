@@ -13,7 +13,7 @@
 // PATH for --emit-tsd.
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -87,6 +87,7 @@ const FIELD_TYPES = {
 	b2Hull: { points: 'b2Vec2[]' },
 	b2ShapeProxy: { points: 'b2Vec2[]' },
 	b2Manifold: { points: 'b2ManifoldPoint[]' },
+	b2LocalManifold: { points: 'b2LocalManifoldPoint[]' },
 	b2Counters: { colorCounts: 'number[]' },
 	b2ChainDef: { points: 'b2Vec2[]', materials: 'b2SurfaceMaterial[]' },
 };
@@ -138,7 +139,51 @@ const METHOD_TYPES = {
 	nilo_World_CastRay: [ [ I32, F32 ], null ],
 	nilo_World_CastShape: [ [ I32, F32 ], null ],
 	nilo_World_Draw: [ [ F32 ], null ],
+	nilo_World_SetCustomFilterCallback: [ [ 'nilo_CustomFilterFcn | null' ], null ],
+	nilo_World_SetPreSolveCallback: [ [ 'nilo_PreSolveFcn | null' ], null ],
 };
+
+const CALLBACK_TYPES = `/** Whether two shapes may touch; called for a new pair when either shape has enableCustomFiltering. */
+export type nilo_CustomFilterFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId) => boolean;
+/** Whether a touching contact stays on for this step; called when both shapes have
+ * enablePreSolveEvents. point is the first contact point in world space, normal points from A to B. */
+export type nilo_PreSolveFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId, point: b2Vec2, normal: b2Vec2) => boolean;`;
+
+// A callback Box2D calls during a step may call only functions that leave the world's lock
+// alone. src/facade.js allows those IN_CALLBACK matches, less LOCKED: that set must be exactly
+// the matching Box2D functions whose source reads the lock.
+function checkCallbackGetters( tsd )
+{
+	const facade = readFileSync( join( root, 'src/facade.js' ), 'utf8' );
+	const pattern = /const IN_CALLBACK = \/(.+)\/;/.exec( facade );
+	const listed = /const LOCKED = new Set\( \[([^\]]*)\] \);/.exec( facade );
+	if ( !pattern || !listed ) throw new Error( 'src/facade.js: IN_CALLBACK or LOCKED not found' );
+	const allowed = new RegExp( pattern[ 1 ] );
+	const locked = new Set( listed[ 1 ].split( ',' ).map( ( name ) => name.trim().replaceAll( "'", '' ) ).filter( Boolean ) );
+	const dir = join( root, 'vendor/box2d/src' );
+	const bodies = new Map();
+	for ( const file of readdirSync( dir ).filter( ( name ) => name.endsWith( '.c' ) ) )
+	{
+		const text = readFileSync( join( dir, file ), 'utf8' );
+		for ( const match of text.matchAll( /^[A-Za-z_][\w\s*]*?\b(b2\w+)\s*\([^;{]*\)\s*\{/gm ) )
+			bodies.set( match[ 1 ], text.slice( match.index, text.indexOf( '\n}\n', match.index ) ) );
+	}
+	const found = new Set();
+	for ( const [ , name ] of tsd.matchAll( /^\s+(b2\w+)\(/gm ) )
+		if ( allowed.test( name ) && /locked|b2GetWorldLocked/.test( bodies.get( name ) ?? '' ) ) found.add( name );
+	const differ = [ ...found ].filter( ( name ) => !locked.has( name ) ).concat( [ ...locked ].filter( ( name ) => !found.has( name ) ) );
+	if ( differ.length ) throw new Error( `src/facade.js: LOCKED must be the getters that read the world's lock; it differs in ${differ.join( ', ' )}` );
+}
+
+// Box2D's pair test is replaced in the files cmake/CMakeLists.txt names (cmake/pair_filter.h):
+// a use anywhere else would keep Box2D's own.
+function checkPairFilterUses()
+{
+	const dir = join( root, 'vendor/box2d/src' );
+	const users = readdirSync( dir ).filter( ( name ) => readFileSync( join( dir, name ), 'utf8' ).includes( 'b2ShouldShapesCollide' ) ).sort();
+	const expected = [ 'broad_phase.c', 'sensor.c', 'shape.h', 'solver.c' ];
+	if ( users.join() !== expected.join() ) throw new Error( `b2ShouldShapesCollide is used in ${users.join( ', ' )}; cmake/CMakeLists.txt replaces it in ${expected.join( ', ' )}` );
+}
 
 const HOST_TYPES = `/** What one instance may hold at once, and holds. */
 export interface Box2DLimits {
@@ -207,7 +252,8 @@ function retypeTsd( file )
 	tsd = tsd.replace( raw, 'interface WasmModule {\n}' );
 	const alias = 'export type Box2DModule = WasmModule & EmbindModule;';
 	if ( !tsd.includes( alias ) ) throw new Error( 'tsd: Box2DModule alias not found: did --emit-tsd output change?' );
-	tsd = tsd.replace( alias, `${HOST_TYPES}\nexport type Box2DModule = WasmModule & EmbindModule & { readonly host: Box2DHost };` );
+	checkCallbackGetters( tsd );
+	tsd = tsd.replace( alias, `${CALLBACK_TYPES}\n${HOST_TYPES}\nexport type Box2DModule = WasmModule & EmbindModule & { readonly host: Box2DHost };` );
 	const factory = 'export default function Box2DFactory (options?: unknown): Promise<Box2DModule>;';
 	if ( !tsd.includes( factory ) ) throw new Error( 'tsd: Box2DFactory declaration not found: did --emit-tsd output change?' );
 	tsd = tsd.replace( factory, `/** Each call makes a new instance with memory of its own. Options are passed on to Emscripten's module object. */
@@ -218,6 +264,7 @@ export default function Box2DFactory (options?: { [option: string]: unknown }): 
 }
 
 assertEmscriptenVersion();
+checkPairFilterUses();
 mkdirSync( join( root, out ), { recursive: true } );
 
 // Box2D as a subproject (cmake/CMakeLists.txt): its own top-level build adds -pthread.

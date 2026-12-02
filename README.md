@@ -9,7 +9,7 @@ Box2D is vendored unchanged (`vendor/box2d`, tag `v3.2.0`). The C API is bound a
 | `box2d.js` | Node, or bundlers that serve the `.wasm` |
 | `box2d.js/inline` | Browser and workers: the wasm is inlined, nothing else to serve |
 
-Single-threaded. A 2,000-body pile steps in about 0.36 ms per step (1/60 s, 4 substeps) on an Apple M5 Pro in Node. The Wasm is 641 KiB (760 KiB inlined); an instance starts with 4 MiB of memory.
+Single-threaded. A 2,000-body pile steps in about 0.36 ms per step (1/60 s, 4 substeps) on an Apple M5 Pro in Node. The Wasm is 652 KiB (775 KiB inlined); an instance starts with 4 MiB of memory.
 
 ## Quick start
 
@@ -38,7 +38,8 @@ b2.b2DestroyWorld(world);
 - **Definitions.** Start from `b2Default*Def()`, change fields, then pass it to `b2Create*`. Every field must be present. User data, callbacks and names are not bound; keep your own maps keyed by id.
 - **64-bit fields** (`categoryBits`, `maskBits`, `userMaterialId`) are `bigint`.
 - **Chains** take `b2ChainDef.points` as `[x, y][]` and `materials` as `b2SurfaceMaterial[]` (one, or one a segment). An open chain needs `ghost1` and `ghost2`.
-- **Not bound:** world callbacks (custom filter, pre-solve, friction, restitution), recordings and replays, snapshots, `b2SetLengthUnitsPerMeter` (global state), timers, and pair-wise collide functions.
+- **Manifolds.** The nine pure functions (`b2CollideCircles`, `b2CollidePolygons`, `b2CollideSegmentAndCapsule`, ...) take shape A, shape B and B's transform in A's frame, and return a `b2LocalManifold` in A's frame: `{ normal, points: { point, separation, id }[], pointCount }`. A capsule or segment whose ends meet is refused (use a circle).
+- **Not bound:** recordings and replays, snapshots, `b2SetLengthUnitsPerMeter` (global state), timers, the chain-segment manifold functions, and Box2D's own callback setters (see Pairs for what stands in their place).
 
 ## Errors, limits and instances
 
@@ -53,6 +54,17 @@ Errors a caller catches leave nothing behind: no error passes through Wasm frame
 **A trap retires the instance.** A failed Box2D assertion (they are on in this build), memory exhaustion (1 GiB at most) or a stack overflow means Box2D's state can no longer be trusted. The call throws an `Error` that says why, `b2.host.retired` is set, and every later call on that instance throws. Call `Box2D()` again for a new instance: **each call makes a separate instance with memory of its own**, and dropping an instance frees everything in it without a call. Give each tenant (each game world, say) its own instance.
 
 `b2.host` is for the embedding page or runtime. Do not hand it to code you do not trust; the rest of the module is safe to.
+
+## Pairs: mixing, filters and callbacks
+
+Four `nilo_World_*` calls decide what happens between two shapes of one world. Without them a world is Box2D's own.
+
+- **`nilo_World_EnableSurfaceMixing(worldId, flag)`** makes friction and restitution mix as the two surfaces' `b2SurfaceMaterial.userMaterialId` say, natively (no call into JS). Bits 0-2 are the friction mode and bits 3-5 the restitution mode: 0 average, 1 `sqrt(a * b)`, 2 product, 3 smaller, 4 larger. Bits 8-23 are the friction priority and bits 24-39 the restitution priority. The side with the higher priority gives the mode; with equal priorities the larger mode code does. Box2D's own mix is mode 1 for friction and 4 for restitution.
+- **`nilo_World_SetContactFilterModes(worldId, either, isolateGroups)`** changes the test of a pair's `b2Filter`s in contacts, sensor overlaps and continuous collision (queries keep theirs). `either`: one shape's mask accepting the other's category is enough, where Box2D needs both. `isolateGroups`: shapes of different `groupIndex` never touch, and shapes of one group, zero included, go by their masks. It applies to pairs Box2D tests from then on: set it when the world is made.
+- **`nilo_World_SetCustomFilterCallback(worldId, callback | null)`**: `(shapeIdA, shapeIdB) => boolean`, asked when Box2D finds a pair of which either shape has `enableCustomFiltering`. Once when the answer lets them touch (the contact stays), again as the shapes move while it is `false`.
+- **`nilo_World_SetPreSolveCallback(worldId, callback | null)`**: `(shapeIdA, shapeIdB, point, normal) => boolean`, called for a touching contact of two shapes that both have `enablePreSolveEvents`, with the first contact point in world space and the normal from A to B. `false` turns the contact off for that step. Box2D asks again only when the two bodies have moved against each other.
+
+Rules for both callbacks. Only an answer of `false` refuses. Inside one, only getters may be called (`b2*_Get*`, `b2*_Is*`, `b2*_IsValid`, `b2Default*`, `b2Make*`, `b2Compute*`); anything else throws, since the world is being stepped. What a callback throws comes out of `b2World_Step` once the step is done, and the pair counts as allowed. Each call costs a crossing into JS, so ask for them only on the shapes that need them.
 
 ## Batches (`nilo_*`)
 
@@ -121,7 +133,7 @@ git clone --recurse-submodules https://github.com/nilo-technologies/box2d.js
 cd box2d.js
 source /path/to/emsdk/emsdk_env.sh
 npm run build        # dist/: box2d.mjs, box2d.wasm, box2d.inline.mjs, box2d.d.ts, LICENSE.txt
-npm test             # test/smoke.mjs and test/refusals.mjs against dist/; needs no toolchain
+npm test             # test/smoke.mjs, test/refusals.mjs and test/hooks.mjs against dist/; needs no toolchain
 npm run test:native  # the pile's hash on the host compiler
 npm run check:dist   # rebuilds and fails when dist/ is not what src/ builds
 ```

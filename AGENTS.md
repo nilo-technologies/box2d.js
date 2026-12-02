@@ -14,6 +14,8 @@
 - `dist/`: built outputs, committed. Rebuild after changing `src/`.
 - `test/smoke.mjs`: smoke tests and the determinism hash; `test/native/pile.c` gives the same hash natively.
 - `test/refusals.mjs`: what is refused and what that leaves behind (ids, arguments, limits, traps, memory).
+- `test/hooks.mjs`: surface mixing, contact filter modes, the filter and pre-solve callbacks, manifolds; its numbers are Unity's for the same scenes.
+- `cmake/pair_filter.h`: force-included into Box2D's `broad_phase.c`, `sensor.c` and `solver.c` (see `cmake/CMakeLists.txt`), where it puts box2d.js's pair test in place of `b2ShouldShapesCollide`. `vendor/box2d` stays unchanged; the build fails if another Box2D file starts using that function.
 
 ## Commands
 
@@ -29,6 +31,7 @@ npm run check:dist   # dist/ is what src/ builds
 - **Nothing throws under Wasm frames.** C++ never throws and never lets JS throw through it: it calls `fail( e_... )` and returns a default; `src/facade.js` throws after the call returns. Typed arrays and point lists cross through the `b2js*` `EM_JS` helpers, which catch and return -1. A new error needs an entry in `BindingError` and, at the same index, in `MESSAGES` (`src/facade.js`).
 - **Every id is checked.** Bind a Box2D function that takes an id with `CHECKED( fn )` (`CHECKED_JOINT( type, fn )` for a joint type's functions), or check with `ok( id )` in a wrapper. A wrapper also checks what Box2D would only assert on (`B2_ASSERT`, not `B2_CHECK_INPUT`): a failed assertion retires the instance.
 - **Everything that creates is counted.** Call `room( kind, count )` before creating bodies, shapes, joints, trees or proxies, and before allocating for them.
+- **A callback Box2D calls during a step** goes through `b2jsHooks` in `src/facade.js`, which keeps the JS function, catches what it throws and lets it call only getters that leave the world's lock alone (`IN_CALLBACK` less `LOCKED`; the build checks `LOCKED` against Box2D's sources).
 - **Batches are registered with `BATCH( fn )`**, which frees scratch vectors above 256 KiB after the call, and return a number.
 
 A new binding that takes or returns `emscripten::val` emits as `any`: give it a type in `METHOD_TYPES` or `FIELD_TYPES` in `scripts/build.mjs` (the build fails on any `any` left).

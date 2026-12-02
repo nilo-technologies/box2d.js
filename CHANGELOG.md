@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.4
+
+Additions; nothing a 0.1.3 caller does changes, and the pile steps to the same bits.
+
+- `nilo_World_EnableSurfaceMixing`: friction and restitution mix by the modes and priorities in the two `userMaterialId`s, natively.
+- `nilo_World_SetContactFilterModes`: either mask may accept a pair, and groups may be kept apart, in contacts, sensors and continuous collision.
+- `nilo_World_SetCustomFilterCallback` and `nilo_World_SetPreSolveCallback`: JS functions called during the step. They may only call getters; what they throw comes out of `b2World_Step`.
+- The nine pure manifold functions (`b2CollideCircles` ... `b2CollideSegmentAndPolygon`) and `b2LocalManifold`.
+- `test/hooks.mjs` checks them against Unity's numbers for the same scenes.
+
 ## 0.1.3
 
 - A batch that creates (`nilo_World_CreateBodies`, `nilo_Body_Create*Shapes`) creates all it is asked for or nothing: when one is refused, those made before it in the call are destroyed, so nothing is left that the caller has no id of.

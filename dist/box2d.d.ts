@@ -191,6 +191,12 @@ export type b2ManifoldPoint = {
   persisted: boolean
 };
 
+export type b2LocalManifoldPoint = {
+  point: b2Vec2,
+  separation: number,
+  id: number
+};
+
 export type b2Profile = {
   step: number,
   pairs: number,
@@ -476,6 +482,12 @@ export type b2ContactData = {
   manifold: b2Manifold
 };
 
+export type b2LocalManifold = {
+  normal: b2Vec2,
+  points: b2LocalManifoldPoint[],
+  pointCount: number
+};
+
 export type b2Counters = {
   byteCount: number,
   bodyCount: number,
@@ -517,6 +529,8 @@ interface EmbindModule {
   b2World_RebuildStaticTree(worldId: b2WorldId): void;
   b2World_IsValid(id: b2WorldId): boolean;
   b2DestroyWorld(worldId: b2WorldId): void;
+  nilo_World_EnableSurfaceMixing(worldId: b2WorldId, flag: boolean): void;
+  nilo_World_SetContactFilterModes(worldId: b2WorldId, either: boolean, isolateGroups: boolean): void;
   b2DestroyBody(bodyId: b2BodyId): void;
   b2Body_ClearForces(bodyId: b2BodyId): void;
   b2Body_UpdateMassFromShapes(bodyId: b2BodyId): void;
@@ -923,9 +937,20 @@ interface EmbindModule {
   b2CastShape(input: b2ShapeCastPairInput): b2CastOutput;
   b2ComputeShapeDistance(input: b2DistanceInput): b2DistanceOutput;
   b2Contact_GetData(contactId: b2ContactId): b2ContactData;
+  b2CollideCircles(circleA: b2Circle, circleB: b2Circle, xf: b2Transform): b2LocalManifold;
+  b2CollideCapsuleAndCircle(capsuleA: b2Capsule, circleB: b2Circle, xf: b2Transform): b2LocalManifold;
+  b2CollideSegmentAndCircle(segmentA: b2Segment, circleB: b2Circle, xf: b2Transform): b2LocalManifold;
+  b2CollidePolygonAndCircle(polygonA: b2Polygon, circleB: b2Circle, xf: b2Transform): b2LocalManifold;
+  b2CollideCapsules(capsuleA: b2Capsule, capsuleB: b2Capsule, xf: b2Transform): b2LocalManifold;
+  b2CollideSegmentAndCapsule(segmentA: b2Segment, capsuleB: b2Capsule, xf: b2Transform): b2LocalManifold;
+  b2CollidePolygonAndCapsule(polygonA: b2Polygon, capsuleB: b2Capsule, xf: b2Transform): b2LocalManifold;
+  b2CollidePolygons(polygonA: b2Polygon, polygonB: b2Polygon, xf: b2Transform): b2LocalManifold;
+  b2CollideSegmentAndPolygon(segmentA: b2Segment, polygonB: b2Polygon, xf: b2Transform): b2LocalManifold;
   b2World_GetCounters(worldId: b2WorldId): b2Counters;
   b2DefaultChainDef(): b2ChainDef;
   b2CreateChain(bodyId: b2BodyId, def: b2ChainDef): b2ChainId;
+  nilo_World_SetCustomFilterCallback(worldId: b2WorldId, callback: nilo_CustomFilterFcn | null): void;
+  nilo_World_SetPreSolveCallback(worldId: b2WorldId, callback: nilo_PreSolveFcn | null): void;
   b2World_GetContactTuning(worldId: b2WorldId): [hertz: number, dampingRatio: number, pushSpeed: number];
   b2Joint_GetConstraintTuning(jointId: b2JointId): [hertz: number, dampingRatio: number];
   b2DistanceJoint_GetSpringForceRange(jointId: b2JointId): [lowerForce: number, upperForce: number];
@@ -972,6 +997,11 @@ interface EmbindModule {
   nilo_World_Draw(out: Float32Array, worldId: b2WorldId, options: nilo_DrawOptions): number;
 }
 
+/** Whether two shapes may touch; called for a new pair when either shape has enableCustomFiltering. */
+export type nilo_CustomFilterFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId) => boolean;
+/** Whether a touching contact stays on for this step; called when both shapes have
+ * enablePreSolveEvents. point is the first contact point in world space, normal points from A to B. */
+export type nilo_PreSolveFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId, point: b2Vec2, normal: b2Vec2) => boolean;
 /** What one instance may hold at once, and holds. */
 export interface Box2DLimits {
   worlds: number;
