@@ -2251,18 +2251,75 @@ void destroyWorld( b2WorldId id )
 // A step is refused when its time step is not a finite, non-negative number, or its sub-step
 // count is outside 1..MAX_SUB_STEPS: a huge count would hold the thread for good.
 constexpr int MAX_SUB_STEPS = 64;
-void worldStep( b2WorldId id, float timeStep, int subStepCount )
+bool canStep( b2WorldId id, float timeStep, int subStepCount )
 {
 	if ( !ok( id ) )
-		return;
-	if ( !b2IsValidFloat( timeStep ) || timeStep < 0.0f || subStepCount < 1 || subStepCount > MAX_SUB_STEPS )
-	{
-		fail( e_argument );
-		return;
-	}
+		return false;
+	return ( b2IsValidFloat( timeStep ) && timeStep >= 0.0f && 1 <= subStepCount && subStepCount <= MAX_SUB_STEPS ) || fail( e_argument );
+}
+
+void step( b2WorldId id, float timeStep, int subStepCount )
+{
 	b2jsFilterModes = g_filterModes[id.index1 - 1];
 	b2World_Step( id, timeStep, subStepCount );
 	b2jsFilterModes = 0;
+}
+
+void worldStep( b2WorldId id, float timeStep, int subStepCount )
+{
+	if ( canStep( id, timeStep, subStepCount ) )
+		step( id, timeStep, subStepCount );
+}
+
+// A step and what a caller reads after every step, in one crossing.
+// counts: 7 ints, as nilo_World_GetEventCounts. outMoveIds: 4 ints per body that moved (bodyId
+// triple, fellAsleep 0/1), as nilo_World_GetBodyMoveEvents. outMoveValues: 7 floats per body
+// (px, py, c, s, then its linear velocity x, y and angular velocity after the step).
+// Returns how many bodies it wrote: those that fit. counts[6] has how many moved; for more
+// than fit, grow the arrays and read with nilo_World_GetBodyMoveEvents and nilo_Body_GetVelocities.
+// Nothing is stepped when an argument is refused.
+constexpr int MOVE_VALUE_STRIDE = 7;
+int worldStepAndRead( b2WorldId id, float timeStep, int subStepCount, val counts, val outMoveIds, val outMoveValues )
+{
+	if ( !canStep( id, timeStep, subStepCount ) )
+		return 0;
+	const size_t countsLength = lengthOf<int32_t>( counts );
+	const size_t idsLength = lengthOf<int32_t>( outMoveIds );
+	const size_t valuesLength = lengthOf<float>( outMoveValues );
+	if ( g_state.error != e_none )
+		return 0;
+	if ( countsLength < 7 )
+		return failed( e_outLength );
+	step( id, timeStep, subStepCount );
+	const b2ContactEvents c = b2World_GetContactEvents( id );
+	const b2SensorEvents s = b2World_GetSensorEvents( id );
+	const b2JointEvents j = b2World_GetJointEvents( id );
+	const b2BodyEvents b = b2World_GetBodyEvents( id );
+	const int32_t found[7] = { c.beginCount, c.endCount, c.hitCount, s.beginCount, s.endCount, j.count, b.moveCount };
+	writeArray( counts, found, 7 );
+	const int fit = std::min( { b.moveCount, (int)( idsLength / 4 ), (int)( valuesLength / MOVE_VALUE_STRIDE ) } );
+	g_outInts.resize( 4 * (size_t)fit );
+	g_out.resize( MOVE_VALUE_STRIDE * (size_t)fit );
+	for ( int i = 0; i < fit; ++i )
+	{
+		const b2BodyMoveEvent& m = b.moveEvents[i];
+		int32_t* o = g_outInts.data() + 4 * i;
+		putId( o, m.bodyId );
+		o[3] = m.fellAsleep ? 1 : 0;
+		float* t = g_out.data() + MOVE_VALUE_STRIDE * i;
+		t[0] = m.transform.p.x;
+		t[1] = m.transform.p.y;
+		t[2] = m.transform.q.c;
+		t[3] = m.transform.q.s;
+		const bool valid = b2Body_IsValid( m.bodyId );
+		const b2Vec2 v = valid ? b2Body_GetLinearVelocity( m.bodyId ) : b2Vec2_zero;
+		t[4] = v.x;
+		t[5] = v.y;
+		t[6] = valid ? b2Body_GetAngularVelocity( m.bodyId ) : 0.0f;
+	}
+	writeArray( outMoveIds, g_outInts.data(), g_outInts.size() );
+	writeArray( outMoveValues, g_out.data(), g_out.size() );
+	return fit;
 }
 
 void worldExplode( b2WorldId id, b2ExplosionDef def )
@@ -3285,6 +3342,8 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2CreateWorld(def)", &createWorld );
 	function( "b2DestroyWorld(worldId)", &destroyWorld );
 	function( "b2World_Step(worldId, timeStep, subStepCount)", &worldStep );
+	function( "nilo_World_StepAndRead(worldId, timeStep, subStepCount, counts, outMoveIds, outMoveValues)",
+			  BATCH( worldStepAndRead ) );
 	function( "nilo_World_EnableSurfaceMixing(worldId, flag)", &worldEnableSurfaceMixing );
 	function( "nilo_World_SetContactFilterModes(worldId, either, isolateGroups)", &worldSetContactFilterModes );
 	function( "nilo_World_SetCustomFilterCallback(worldId, callback)", &worldSetCustomFilterCallback );

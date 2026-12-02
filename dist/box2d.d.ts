@@ -949,6 +949,7 @@ interface EmbindModule {
   b2World_GetCounters(worldId: b2WorldId): b2Counters;
   b2DefaultChainDef(): b2ChainDef;
   b2CreateChain(bodyId: b2BodyId, def: b2ChainDef): b2ChainId;
+  nilo_World_StepAndRead(worldId: b2WorldId, timeStep: number, subStepCount: number, counts: Int32Array, outMoveIds: Int32Array, outMoveValues: Float32Array): number;
   nilo_World_SetCustomFilterCallback(worldId: b2WorldId, callback: nilo_CustomFilterFcn | null): void;
   nilo_World_SetPreSolveCallback(worldId: b2WorldId, callback: nilo_PreSolveFcn | null): void;
   b2World_GetContactTuning(worldId: b2WorldId): [hertz: number, dampingRatio: number, pushSpeed: number];

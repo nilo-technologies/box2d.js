@@ -315,6 +315,33 @@ await test( 'callbacks during the step: a custom filter and a pre-solve decide p
 	near( failing.y, RESTS, 0.001, 'the step finished' );
 	assert.equal( b2.host.retired, null );
 
+	// nilo_World_StepAndRead steps as b2World_Step does: the callbacks run inside it, and it cannot be called from one.
+	{
+		const id = world( b2 );
+		const { body, shapeDef } = scene( b2, id, { at: [ 0, 2 ], mover: custom } );
+		b2.b2CreateCircleShape( body, shapeDef, { center: [ 0, 0 ], radius: 0.25 } );
+		const reads = [ new Int32Array( 7 ), new Int32Array( 4 ), new Float32Array( 7 ) ];
+		const nested = [];
+		b2.nilo_World_SetCustomFilterCallback( id, () =>
+		{
+			try
+			{
+				b2.nilo_World_StepAndRead( id, 0.02, 4, ...reads );
+				nested.push( 'ran' );
+			}
+			catch ( error )
+			{
+				nested.push( /may only call getters/.test( error.message ) ? 'refused' : error.message );
+			}
+			return false;
+		} );
+		for ( let step = 0; step < 100; step++ ) assert.equal( b2.nilo_World_StepAndRead( id, 0.02, 4, ...reads ), 1 );
+		near( reads[ 2 ][ 1 ], FALLS, 0.01, 'the filter refused the pair in StepAndRead' );
+		assert.ok( reads[ 2 ][ 5 ] < -15, `${reads[ 2 ][ 5 ]}` );
+		assert.ok( nested.length >= 1 && nested.every( ( outcome ) => outcome === 'refused' ), nested.join() );
+		b2.b2DestroyWorld( id );
+	}
+
 	// A getter given a wrong id inside a callback throws there, and the instance goes on.
 	const wrong = drop( b2, {
 		ball: custom,

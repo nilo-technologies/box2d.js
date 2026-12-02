@@ -98,6 +98,7 @@ Each batch call crosses the boundary once and fills or reads typed arrays the ca
 | `nilo_World_GetSensorBeginEvents` / `EndEvents(out, worldId)` | 6 ints: sensor shape, visitor shape |
 | `nilo_World_GetJointEvents(out, worldId)` | 3 ints per joint past its force or torque threshold |
 | `nilo_World_GetBodyMoveEvents(outIds, outTransforms, worldId)` | 4 ints (id, fellAsleep) and 4 floats per moved body |
+| `nilo_World_StepAndRead(worldId, timeStep, subStepCount, counts, outMoveIds, outMoveValues)` | `b2World_Step`, then the 7 event counts, then per moved body 4 ints (id, fellAsleep) and 7 floats: px, py, c, s, linear velocity x, y, angular velocity. Returns the bodies written (those that fit; `counts[6]` has how many moved) |
 | `nilo_World_OverlapAABB` / `OverlapShape(out, worldId, ..., filter)` | shape id triples |
 | `nilo_World_CastRay` / `CastShape(outIds, outValues, worldId, ..., filter, closest)` | 3 ints and 5 floats (point, normal, fraction), nearest first |
 | `nilo_World_ApplyBuoyancy(worldId, aabb, input, timeStep)`, `nilo_Body_ApplyBuoyancy(bodyId, input, timeStep)` | see below |

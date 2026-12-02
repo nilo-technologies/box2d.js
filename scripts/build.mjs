@@ -134,6 +134,7 @@ const METHOD_TYPES = {
 	nilo_World_GetSensorEndEvents: [ [ I32 ], null ],
 	nilo_World_GetJointEvents: [ [ I32 ], null ],
 	nilo_World_GetBodyMoveEvents: [ [ I32, F32 ], null ],
+	nilo_World_StepAndRead: [ [ I32, I32, F32 ], null ],
 	nilo_World_OverlapAABB: [ [ I32 ], null ],
 	nilo_World_OverlapShape: [ [ I32 ], null ],
 	nilo_World_CastRay: [ [ I32, F32 ], null ],

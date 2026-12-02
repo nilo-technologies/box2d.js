@@ -247,6 +247,68 @@ for ( const [ name, Box2D ] of Object.entries( builds ) )
 		b2.b2DestroyDynamicTree( tree );
 	} );
 
+	await test( `${name}: a step and its reads in one call`, async () =>
+	{
+		// Two instances step the same pile: one with the separate calls, one with nilo_World_StepAndRead.
+		const other = await Box2D();
+		const count = 200;
+		const apart = pile( b2, count );
+		const joined = pile( other, count );
+		const expected = { counts: new Int32Array( 7 ), ids: new Int32Array( 4 * count ), transforms: new Float32Array( 4 * count ), velocities: new Float32Array( 3 * count ) };
+		const read = { counts: new Int32Array( 7 ), ids: new Int32Array( 4 * count ), values: new Float32Array( 7 * count ) };
+		let moved = 0;
+		for ( let step = 0; step < 120; step++ )
+		{
+			b2.b2World_Step( apart.world, 1 / 60, 4 );
+			b2.nilo_World_GetEventCounts( expected.counts, apart.world );
+			const total = b2.nilo_World_GetBodyMoveEvents( expected.ids, expected.transforms, apart.world );
+			const wrote = other.nilo_World_StepAndRead( joined.world, 1 / 60, 4, read.counts, read.ids, read.values );
+			assert.equal( wrote, total );
+			assert.deepEqual( [ ...read.counts ], [ ...expected.counts ] );
+			assert.equal( read.counts[ 6 ], total );
+			assert.deepEqual( [ ...read.ids.subarray( 0, 4 * total ) ], [ ...expected.ids.subarray( 0, 4 * total ) ] );
+			// The velocities are those the bodies have after the step.
+			const movedIds = new Int32Array( 3 * total );
+			for ( let i = 0; i < total; i++ ) movedIds.set( expected.ids.subarray( 4 * i, 4 * i + 3 ), 3 * i );
+			b2.nilo_Body_GetVelocities( expected.velocities, movedIds );
+			for ( let i = 0; i < total; i++ )
+			{
+				assert.deepEqual( [ ...read.values.subarray( 7 * i, 7 * i + 4 ) ], [ ...expected.transforms.subarray( 4 * i, 4 * i + 4 ) ] );
+				assert.deepEqual( [ ...read.values.subarray( 7 * i + 4, 7 * i + 7 ) ], [ ...expected.velocities.subarray( 3 * i, 3 * i + 3 ) ] );
+			}
+			moved = Math.max( moved, total );
+		}
+		assert.equal( moved, count );
+
+		// Arrays that hold fewer bodies than moved: those that fit are written, counts has them all,
+		// and the separate read still gives the rest.
+		const few = { ids: new Int32Array( 4 * 3 ), values: new Float32Array( 7 * 5 ) };
+		b2.b2World_Step( apart.world, 1 / 60, 4 );
+		const total = b2.nilo_World_GetBodyMoveEvents( expected.ids, expected.transforms, apart.world );
+		assert.ok( total > 5 );
+		assert.equal( other.nilo_World_StepAndRead( joined.world, 1 / 60, 4, read.counts, few.ids, few.values ), 3 );
+		assert.equal( read.counts[ 6 ], total );
+		assert.deepEqual( [ ...few.ids ], [ ...expected.ids.subarray( 0, 12 ) ] );
+		assert.deepEqual( [ ...few.values.subarray( 21 ) ], new Array( 14 ).fill( 0 ) );
+		const after = { ids: new Int32Array( 4 * count ), transforms: new Float32Array( 4 * count ) };
+		assert.equal( other.nilo_World_GetBodyMoveEvents( after.ids, after.transforms, joined.world ), total );
+		assert.deepEqual( [ ...after.transforms ], [ ...expected.transforms ] );
+		assert.equal( other.nilo_World_StepAndRead( joined.world, 1 / 60, 4, read.counts, new Int32Array( 0 ), new Float32Array( 0 ) ), 0 );
+
+		// A refused call steps nothing.
+		const before = new Float32Array( 4 * count );
+		const still = new Float32Array( 4 * count );
+		other.nilo_Body_GetTransforms( before, joined.ids );
+		assert.throws( () => other.nilo_World_StepAndRead( joined.world, 1 / 60, 4, new Int32Array( 6 ), read.ids, read.values ), /out array is shorter/ );
+		assert.throws( () => other.nilo_World_StepAndRead( joined.world, 1 / 60, 4, read.counts, read.ids, new Float64Array( 7 ) ), /argument/ );
+		assert.throws( () => other.nilo_World_StepAndRead( joined.world, 1 / 60, 0, read.counts, read.ids, read.values ), /argument/ );
+		assert.throws( () => other.nilo_World_StepAndRead( joined.world, NaN, 4, read.counts, read.ids, read.values ), /argument/ );
+		assert.throws( () => other.nilo_World_StepAndRead( { index1: 0, generation: 0 }, 1 / 60, 4, read.counts, read.ids, read.values ), /world id is not valid/ );
+		other.nilo_Body_GetTransforms( still, joined.ids );
+		assert.deepEqual( [ ...still ], [ ...before ] );
+		b2.b2DestroyWorld( apart.world );
+	} );
+
 	await test( `${name}: 2,000 bodies, determinism`, () =>
 	{
 		const { world, ids } = pile( b2 );
