@@ -77,10 +77,14 @@ var b2jsHooks = { filter: () => 1, preSolve: () => 1 };
 	let calling = 0;
 	let thrown = null;
 	// What a callback may call: functions that only read, or that touch no world. Box2D locks the
-	// world while it steps, and asserts in everything that would change it. scripts/build.mjs
-	// checks that none of these touches the lock, and that LOCKED names all that match and do.
+	// world while it steps, and asserts in everything that would change it, and in some that
+	// only read: every function of one joint type (LOCKED_JOINT), and those LOCKED names.
+	// test/fuzz.mjs calls every function of the module inside a callback: each is refused here
+	// or runs.
 	const IN_CALLBACK = /^b2(?:\w+_(?:Get|Is|Are)\w*|Default\w+|Make\w+|Compute\w+|IsValid\w*)$/;
-	const LOCKED = new Set( [ 'b2World_GetWorkerCount', 'b2Body_GetContactCapacity', 'b2Shape_GetContactCapacity', 'b2Shape_GetSensorCapacity', 'b2Chain_GetSegmentCount', 'b2World_GetBounds', 'b2DistanceJoint_GetCurrentLength' ] );
+	const LOCKED_JOINT = /^b2(?:Distance|Filter|Motor|Mover|Pogo|Prismatic|Revolute|Weld|Wheel)Joint_/;
+	const LOCKED = new Set( [ 'b2World_GetWorkerCount', 'b2Body_GetContactCapacity', 'b2Shape_GetContactCapacity', 'b2Shape_GetSensorCapacity', 'b2Chain_GetSegmentCount', 'b2Chain_GetSurfaceMaterial', 'b2World_GetBounds' ] );
+	const inCallback = ( name ) => IN_CALLBACK.test( name ) && !LOCKED_JOINT.test( name ) && !LOCKED.has( name );
 
 	const run = ( table, world0, a1, aGeneration, b1, bGeneration, more ) =>
 	{
@@ -136,15 +140,17 @@ var b2jsHooks = { filter: () => 1, preSolve: () => 1 };
 	};
 
 	// Errors that leave Wasm frames behind in an unknown state: a trap, or the JS stack running
-	// out inside the module.
+	// out inside the module (a RangeError, or Firefox's InternalError). Any other RangeError is
+	// embind's, before the call: a number that is no whole number for a 64-bit argument.
 	const isFatal = ( error ) =>
-		error instanceof WebAssembly.RuntimeError || error instanceof RangeError
+		error instanceof WebAssembly.RuntimeError
+		|| ( error instanceof RangeError && /stack|recursion/i.test( String( error.message ) ) )
 		|| ( typeof InternalError === 'function' && error instanceof InternalError );
 
-	const guard = ( name, raw, prepare ) => function ()
+	const guard = ( name, raw, prepare, callable = inCallback( name ) ) => function ()
 	{
 		if ( retired !== null ) throw new Error( `box2d.js: ${name}: this instance can no longer be used: ${retired}. Create a new one.` );
-		if ( calling > 0 && ( !IN_CALLBACK.test( name ) || LOCKED.has( name ) ) )
+		if ( calling > 0 && !callable )
 			throw new Error( `box2d.js: ${name}: a filter or pre-solve callback may only call getters; the world is being stepped` );
 		const args = prepare === undefined ? arguments : prepare.apply( null, arguments );
 		const stack = stackSave();

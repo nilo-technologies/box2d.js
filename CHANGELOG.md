@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.8
+
+No call with ordinary wrong arguments ends the instance, and a callback cannot either. Nothing a caller of 0.1.7 does right changes. (Still open: numbers near the end of single precision, 1e20 and beyond, can overflow inside Box2D and trip an assertion.)
+
+- Refused, where a Box2D assertion ended the instance: a joint's `SetLimits` and `b2DistanceJoint_SetSpringForceRange` with a lower above the upper, the four `b2WeldJoint_Set*Hertz/DampingRatio` with a negative number, a polygon whose outline is not convex and counter-clockwise or whose normals or centroid are not its own (`b2CreatePolygonShape`, `b2Shape_SetPolygon` and the pure polygon functions), `b2ComputePolygonMass` with a negative density, `b2Shape_SetSegment`/`SetChainSegment` on a segment a chain owns, `b2ComputeRotationBetweenUnitVectors` with a vector that is not a unit one, `b2World_CastMover` with a radius of at most twice Box2D's slop, `b2MakeOffsetPolygon`/`b2MakeOffsetRoundedPolygon` with a rotation that is not one, `b2CastShapeCircle`/`b2CastShapeCapsule` with a negative radius. A pose or a manifold shape further than Box2D's 100 km from the origin (`b2Joint_SetLocalFrameA`, a joint definition's frames, `b2MakeOffsetPolygon`, the `b2Collide*` functions).
+- A number that is no whole number for a 64-bit argument or field (`categoryBits: 1.5`, `NaN`) throws embind's `RangeError` and no longer ends the instance.
+- What embind converted of a call's arguments before it refuses one is freed (it leaked about 80 bytes an error).
+- Inside a filter or pre-solve callback, the getters of one joint type (`b2RevoluteJoint_GetCurrentAngle`, `b2WheelJoint_IsMotorEnabled`, ...) and `b2Chain_GetSurfaceMaterial` throw the callback rule's `Error`; they ended the instance. `b2Joint_*` getters still run there.
+- `b2WorldDef.capacity` and `b2CreateDynamicTree`'s count reserve nothing (the count beyond 1,024): one world could take 950 MiB, and 42 trees the whole gigabyte, under the default limits.
+- `nilo_World_ApplyBuoyancy` and `nilo_Body_ApplyBuoyancy` give the same forces to the bit, about four times faster (two zones over 19,000 bodies: 4.4 ms to 1.1 ms): they read the world's own arrays, ask only the tree of dynamic bodies, and leave out what lies above a surface along an axis.
+- `test/fuzz.mjs`: every function of `dist/box2d.d.ts`, with arguments built from its types, each number wrong in turn (negative, zero, 0.5, 1e6, 1e9, 1e-30, descending) and the world stepped after; then every function inside a pre-solve callback. `test/buoyancy.mjs`: eleven scenes whose hashes 0.1.7 printed.
+
 ## 0.1.7
 
 - `nilo_World_StepAndRead`: a step, the event counts and the moved bodies' transforms and velocities in one call.

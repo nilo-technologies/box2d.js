@@ -350,7 +350,13 @@ bool ok( b2ContactId id ) { return b2Contact_IsValid( id ) || fail( e_contact );
 bool ok( float value ) { return !std::isnan( value ) || fail( e_argument ); }
 bool ok( b2Vec2 value ) { return b2IsValidVec2( value ) || fail( e_argument ); }
 bool ok( b2AABB value ) { return b2IsValidAABB( value ) || fail( e_argument ); }
-bool ok( b2Transform value ) { return b2IsValidTransform( value ) || fail( e_argument ); }
+// A pose is within Box2D's 100 km: beyond it single precision cannot tell a shape's points apart,
+// and Box2D asserts on what it computes from them.
+bool isPlaced( b2Vec2 p )
+{
+	return b2IsValidVec2( p ) && b2AbsFloat( p.x ) <= B2_HUGE && b2AbsFloat( p.y ) <= B2_HUGE;
+}
+bool ok( b2Transform value ) { return ( b2IsValidTransform( value ) && isPlaced( value.p ) ) || fail( e_argument ); }
 template <typename T> bool ok( const T& ) { return true; }
 
 // Box2D asserts on a segment shorter than its linear slop.
@@ -395,6 +401,28 @@ template <typename R, typename... A, R ( *Fn )( b2JointId, A... ), int Type> str
 	}
 };
 #define CHECKED_JOINT( type, fn ) &CheckedJoint<&fn, type>::call
+
+// A joint's limits or force range: Box2D asserts on a lower above its upper.
+template <auto Fn, int Type> struct JointRange
+{
+	static void call( b2JointId jointId, float lower, float upper )
+	{
+		if ( ok( lower ) && ok( upper ) && ordered( lower, upper ) )
+			CheckedJoint<Fn, Type>::call( jointId, lower, upper );
+	}
+};
+#define JOINT_RANGE( type, fn ) &JointRange<&fn, type>::call
+
+// A joint's stiffness or damping: Box2D asserts on one that is negative or not a number.
+template <auto Fn, int Type> struct JointRate
+{
+	static void call( b2JointId jointId, float rate )
+	{
+		if ( ( b2IsValidFloat( rate ) && rate >= 0.0f ) || fail( e_argument ) )
+			CheckedJoint<Fn, Type>::call( jointId, rate );
+	}
+};
+#define JOINT_RATE( type, fn ) &JointRate<&fn, type>::call
 
 // ---- typed array transfer -------------------------------------------------------------------
 
@@ -491,6 +519,9 @@ b2WorldDef fixWorldDef( b2WorldDef d )
 	d.userTaskContext = nullptr;
 	d.userData = nullptr;
 	d.internalValue = defaults.internalValue;
+	// What a world holds grows as it is filled, under the instance's limits. A def's capacities
+	// would reserve memory for counts no limit has seen: they are not used.
+	d.capacity = defaults.capacity;
 	return d;
 }
 
@@ -538,11 +569,48 @@ bool isProxy( const b2ShapeProxy& proxy )
 	return true;
 }
 
+// A polygon as Box2D makes them: a convex counter-clockwise outline (or the one or two points of
+// a rounded point or capsule) whose normals and centroid belong to it. Box2D trusts all three,
+// and asserts later, in the step, on what it computes from wrong ones.
 bool isPolygon( const b2Polygon& polygon )
 {
-	return ( 1 <= polygon.count && polygon.count <= B2_MAX_POLYGON_VERTICES && b2IsValidFloat( polygon.radius ) &&
-			 polygon.radius >= 0.0f ) ||
-		   fail( e_argument );
+	const int count = polygon.count;
+	if ( !( 1 <= count && count <= B2_MAX_POLYGON_VERTICES && b2IsValidFloat( polygon.radius ) && polygon.radius >= 0.0f &&
+			b2IsValidVec2( polygon.centroid ) ) )
+		return fail( e_argument );
+	b2Hull hull = {};
+	hull.count = count;
+	b2Vec2 lower = polygon.vertices[0];
+	b2Vec2 upper = lower;
+	for ( int i = 0; i < count; ++i )
+	{
+		const b2Vec2 v = polygon.vertices[i];
+		if ( !b2IsValidVec2( v ) || b2AbsFloat( v.x ) > B2_HUGE || b2AbsFloat( v.y ) > B2_HUGE )
+			return fail( e_argument );
+		hull.points[i] = v;
+		lower = b2Min( lower, v );
+		upper = b2Max( upper, v );
+	}
+	if ( count == 1 )
+		return polygon.radius > 0.0f || fail( e_argument );
+	if ( count == 2 ? !apart( hull.points[0], hull.points[1] ) : !b2ValidateHull( &hull ) )
+		return fail( e_argument );
+	const float slop = B2_LINEAR_SLOP;
+	if ( polygon.centroid.x < lower.x - slop || polygon.centroid.x > upper.x + slop || polygon.centroid.y < lower.y - slop ||
+		 polygon.centroid.y > upper.y + slop )
+		return fail( e_argument );
+	for ( int i = 0; i < count; ++i )
+	{
+		const b2Vec2 normal = b2Normalize( b2CrossVS( b2Sub( hull.points[( i + 1 ) % count], hull.points[i] ), 1.0f ) );
+		if ( !b2IsValidVec2( polygon.normals[i] ) || b2DistanceSquared( normal, polygon.normals[i] ) > 1.0e-6f )
+			return fail( e_argument );
+	}
+	return true;
+}
+
+bool isRadius( float radius )
+{
+	return ( b2IsValidFloat( radius ) && radius >= 0.0f ) || fail( e_argument );
 }
 
 bool isRay( const b2RayCastInput& input )
@@ -1442,7 +1510,9 @@ int worldCastShape( val outIds, val outValues, b2WorldId worldId, b2ShapeProxy p
 
 float worldCastMover( b2WorldId worldId, b2Capsule mover, b2Vec2 translation, b2QueryFilter filter )
 {
-	if ( !ok( worldId ) || !ok( mover.center1 ) || !ok( mover.center2 ) || !ordered( 0.0f, mover.radius ) || !ok( translation ) )
+	// Box2D asserts on a mover no wider than its slop.
+	if ( !ok( worldId ) || !ok( mover.center1 ) || !ok( mover.center2 ) || !ok( translation ) ||
+		 !( ( b2IsValidFloat( mover.radius ) && mover.radius > 2.0f * B2_LINEAR_SLOP ) || fail( e_argument ) ) )
 		return 1.0f;
 	return b2World_CastMover( worldId, b2Vec2_zero, &mover, translation, filter );
 }
@@ -1506,7 +1576,9 @@ TreeId createDynamicTree( int proxyCapacity )
 	if ( slot == g_trees.size() )
 		g_trees.emplace_back();
 	Tree& t = g_trees[slot];
-	t.tree = b2CreateDynamicTree( std::max( proxyCapacity, 16 ) );
+	// The capacity only spares a tree that is filled at once a few growths: beyond a small one
+	// it is not reserved, as the limit on proxies counts those made, not room for them.
+	t.tree = b2CreateDynamicTree( std::clamp( proxyCapacity, 16, 1024 ) );
 	g_treeCount++;
 	return TreeId{ (int32_t)slot + 1, t.generation };
 }
@@ -1685,7 +1757,8 @@ b2DistanceOutput computeShapeDistance( b2DistanceInput input )
 // ---- buoyancy -------------------------------------------------------------------------------------
 // Nilo's: Box2D has none. For every dynamic shape the query finds, the part below the surface
 // plane (a polygon, circles and capsules as 16-gons) gives an Archimedean force at its centroid,
-// plus flow and damping. Damping is clamped so one step cannot reverse the motion.
+// plus flow and damping. Damping is clamped so one step cannot reverse the motion. The work is
+// in cmake/buoyancy.c.
 
 struct BuoyancyInput
 {
@@ -1705,130 +1778,39 @@ BuoyancyInput defaultBuoyancyInput()
 	return BuoyancyInput{ { 0.0f, 0.0f }, { 0.0f, 1.0f }, 1.0f, 0.0f, 0.0f, b2Rot_identity, 0.0f, UINT64_MAX, false };
 }
 
-constexpr int ROUND_POINTS = 16;
-constexpr int MAX_OUTLINE = 2 * ROUND_POINTS + B2_MAX_POLYGON_VERTICES;
-
-int shapeOutline( b2ShapeId shapeId, b2Transform xf, b2Vec2* out )
+// cmake/buoyancy.c, compiled into Box2D: it reads the world's own arrays.
+extern "C"
 {
-	switch ( b2Shape_GetType( shapeId ) )
+	struct niloBuoyancy
 	{
-		case b2_polygonShape:
-		{
-			const b2Polygon p = b2Shape_GetPolygon( shapeId );
-			for ( int i = 0; i < p.count; ++i )
-				out[i] = b2TransformPoint( xf, p.vertices[i] );
-			return p.count;
-		}
-		case b2_circleShape:
-		{
-			const b2Circle c = b2Shape_GetCircle( shapeId );
-			const b2Vec2 center = b2TransformPoint( xf, c.center );
-			for ( int i = 0; i < ROUND_POINTS; ++i )
-			{
-				const b2CosSin cs = b2ComputeCosSin( 2.0f * B2_PI * i / ROUND_POINTS );
-				out[i] = b2Vec2{ center.x + c.radius * cs.cosine, center.y + c.radius * cs.sine };
-			}
-			return ROUND_POINTS;
-		}
-		case b2_capsuleShape:
-		{
-			const b2Capsule c = b2Shape_GetCapsule( shapeId );
-			const b2Vec2 p1 = b2TransformPoint( xf, c.center1 );
-			const b2Vec2 p2 = b2TransformPoint( xf, c.center2 );
-			const b2Vec2 axis = b2Normalize( b2Sub( p2, p1 ) );
-			const float base = b2Atan2( axis.y, axis.x );
-			int n = 0;
-			for ( int i = 0; i <= ROUND_POINTS / 2; ++i )
-			{
-				const b2CosSin cs = b2ComputeCosSin( base - 0.5f * B2_PI + B2_PI * i / ( ROUND_POINTS / 2 ) );
-				out[n++] = b2Vec2{ p2.x + c.radius * cs.cosine, p2.y + c.radius * cs.sine };
-			}
-			for ( int i = 0; i <= ROUND_POINTS / 2; ++i )
-			{
-				const b2CosSin cs = b2ComputeCosSin( base + 0.5f * B2_PI + B2_PI * i / ( ROUND_POINTS / 2 ) );
-				out[n++] = b2Vec2{ p1.x + c.radius * cs.cosine, p1.y + c.radius * cs.sine };
-			}
-			return n;
-		}
-		default:
-			return 0;
-	}
+		b2Vec2 surfacePosition;
+		b2Vec2 surfaceNormal;
+		b2Vec2 gravity;
+		float density;
+		float linearDamping;
+		float angularDamping;
+		b2Rot flowDirection;
+		float flowSpeed;
+		uint64_t mask;
+		bool useTriggers;
+		float timeStep;
+	};
+	int niloWorld_ApplyBuoyancy( b2WorldId worldId, b2AABB aabb, const niloBuoyancy* input );
+	int niloBody_ApplyBuoyancy( b2BodyId bodyId, const niloBuoyancy* input );
 }
 
-// Keeps the part of the polygon below the plane (dot(p - s, n) <= 0). Returns the new count.
-int clipBelow( const b2Vec2* in, int count, b2Vec2 s, b2Vec2 n, b2Vec2* out )
+niloBuoyancy buoyancyOf( const BuoyancyInput& input, b2Vec2 gravity, float timeStep )
 {
-	int m = 0;
-	for ( int i = 0; i < count; ++i )
-	{
-		const b2Vec2 a = in[i];
-		const b2Vec2 b = in[( i + 1 ) % count];
-		const float da = b2Dot( b2Sub( a, s ), n );
-		const float db = b2Dot( b2Sub( b, s ), n );
-		if ( da <= 0.0f )
-			out[m++] = a;
-		if ( ( da < 0.0f && db > 0.0f ) || ( da > 0.0f && db < 0.0f ) )
-			out[m++] = b2Lerp( a, b, da / ( da - db ) );
-	}
-	return m;
+	return niloBuoyancy{ input.surfacePosition, b2Normalize( input.surfaceNormal ), gravity, input.density, input.linearDamping,
+						 input.angularDamping, input.flowDirection, input.flowSpeed, input.mask, input.useTriggers, timeStep };
 }
 
-bool applyShapeBuoyancy( b2ShapeId shapeId, const BuoyancyInput& input, b2Vec2 normal, b2Vec2 gravity, float timeStep )
+// A negative count is a force that came out as not a number.
+int applied( int count )
 {
-	const b2BodyId bodyId = b2Shape_GetBody( shapeId );
-	if ( b2Body_GetType( bodyId ) != b2_dynamicBody )
-		return false;
-	if ( b2Shape_IsSensor( shapeId ) && !input.useTriggers )
-		return false;
-	if ( ( b2Shape_GetFilter( shapeId ).categoryBits & input.mask ) == 0 )
-		return false;
-	b2Vec2 outline[MAX_OUTLINE];
-	b2Vec2 clipped[MAX_OUTLINE * 2];
-	const int count = shapeOutline( shapeId, b2Body_GetTransform( bodyId ), outline );
-	if ( count < 3 )
-		return false;
-	const int m = clipBelow( outline, count, input.surfacePosition, normal, clipped );
-	if ( m < 3 )
-		return false;
-	float area = 0.0f;
-	b2Vec2 centroid = b2Vec2_zero;
-	const b2Vec2 origin = clipped[0];
-	for ( int i = 1; i + 1 < m; ++i )
-	{
-		const b2Vec2 e1 = b2Sub( clipped[i], origin );
-		const b2Vec2 e2 = b2Sub( clipped[i + 1], origin );
-		const float a = 0.5f * b2Cross( e1, e2 );
-		area += a;
-		centroid = b2MulAdd( centroid, a / 3.0f, b2Add( e1, e2 ) );
-	}
-	if ( area <= FLT_EPSILON )
-		return false;
-	centroid = b2Add( origin, b2MulSV( 1.0f / area, centroid ) );
-	const float density = std::max( input.density, FLT_EPSILON );
-	b2Vec2 force = b2MulSV( -density * area, gravity );
-	force = b2MulAdd( force, input.flowSpeed * area, b2Vec2{ input.flowDirection.c, input.flowDirection.s } );
-	const float mass = b2Body_GetMass( bodyId );
-	if ( input.linearDamping > 0.0f && mass > 0.0f )
-	{
-		const b2Vec2 v = b2Body_GetWorldPointVelocity( bodyId, centroid );
-		b2Vec2 drag = b2MulSV( -input.linearDamping * area, v );
-		const float most = mass * b2Length( v ) / timeStep;
-		const float magnitude = b2Length( drag );
-		if ( magnitude > most && magnitude > 0.0f )
-			drag = b2MulSV( most / magnitude, drag );
-		force = b2Add( force, drag );
-	}
-	b2Body_ApplyForce( bodyId, force, centroid, true );
-	const float inertia = b2Body_GetRotationalInertia( bodyId );
-	if ( input.angularDamping > 0.0f && inertia > 0.0f )
-	{
-		const float w = b2Body_GetAngularVelocity( bodyId );
-		float torque = -input.angularDamping * area * w;
-		const float most = inertia * std::fabs( w ) / timeStep;
-		torque = std::max( -most, std::min( most, torque ) );
-		b2Body_ApplyTorque( bodyId, torque, true );
-	}
-	return true;
+	if ( count < 0 )
+		fail( e_argument );
+	return std::max( count, 0 );
 }
 
 // Returns how many shapes got buoyancy.
@@ -1836,34 +1818,20 @@ int worldApplyBuoyancy( b2WorldId worldId, b2AABB aabb, BuoyancyInput input, flo
 {
 	if ( !ok( worldId ) || !ok( aabb ) )
 		return 0;
-	if ( timeStep <= 0.0f )
+	if ( !( timeStep > 0.0f ) )
 		return 0;
-	const b2Vec2 normal = b2Normalize( input.surfaceNormal );
-	const b2Vec2 gravity = b2World_GetGravity( worldId );
-	g_shapeIds.clear();
-	b2World_OverlapAABB( worldId, b2Vec2_zero, aabb, b2DefaultQueryFilter(), collectShape, nullptr );
-	const std::vector<b2ShapeId> shapes = g_shapeIds;
-	int applied = 0;
-	for ( b2ShapeId shapeId : shapes )
-		applied += applyShapeBuoyancy( shapeId, input, normal, gravity, timeStep ) ? 1 : 0;
-	return applied;
+	const niloBuoyancy in = buoyancyOf( input, b2World_GetGravity( worldId ), timeStep );
+	return applied( niloWorld_ApplyBuoyancy( worldId, aabb, &in ) );
 }
 
 int bodyApplyBuoyancy( b2BodyId bodyId, BuoyancyInput input, float timeStep )
 {
 	if ( !ok( bodyId ) )
 		return 0;
-	if ( timeStep <= 0.0f )
+	if ( !( timeStep > 0.0f ) )
 		return 0;
-	const b2Vec2 normal = b2Normalize( input.surfaceNormal );
-	const b2Vec2 gravity = b2World_GetGravity( b2Body_GetWorld( bodyId ) );
-	g_shapeIds.resize( std::max( b2Body_GetShapeCount( bodyId ), 0 ) );
-	const int n = b2Body_GetShapes( bodyId, g_shapeIds.data(), (int)g_shapeIds.size() );
-	const std::vector<b2ShapeId> shapes( g_shapeIds.begin(), g_shapeIds.begin() + n );
-	int applied = 0;
-	for ( b2ShapeId shapeId : shapes )
-		applied += applyShapeBuoyancy( shapeId, input, normal, gravity, timeStep ) ? 1 : 0;
-	return applied;
+	const niloBuoyancy in = buoyancyOf( input, b2World_GetGravity( b2Body_GetWorld( bodyId ) ), timeStep );
+	return applied( niloBody_ApplyBuoyancy( bodyId, &in ) );
 }
 
 // ---- debug draw -------------------------------------------------------------------------------
@@ -2074,7 +2042,7 @@ bool contactIsValid( b2ContactId id ) { return b2Contact_IsValid( id ); }
 
 bool finite( b2Vec2 v )
 {
-	return b2IsValidVec2( v );
+	return isPlaced( v );
 }
 bool spans( b2Vec2 a, b2Vec2 b )
 {
@@ -2107,7 +2075,7 @@ template <typename A, typename B, b2LocalManifold ( *Collide )( const A*, const 
 {
 	static b2LocalManifold call( A shapeA, B shapeB, b2Transform xf )
 	{
-		if ( !collides( shapeA ) || !collides( shapeB ) || !b2IsValidTransform( xf ) )
+		if ( !collides( shapeA ) || !collides( shapeB ) || !b2IsValidTransform( xf ) || !isPlaced( xf.p ) )
 		{
 			fail( e_argument );
 			return b2LocalManifold{};
@@ -2339,6 +2307,8 @@ b2BodyId createBody( b2WorldId worldId, b2BodyDef def )
 }
 
 bool ok( const b2Polygon& polygon ) { return isPolygon( polygon ); }
+bool ok( const b2Circle& circle ) { return ok( circle.center ) && isRadius( circle.radius ); }
+bool ok( const b2Capsule& capsule ) { return ok( capsule.center1 ) && ok( capsule.center2 ) && isRadius( capsule.radius ); }
 
 bool ok( const b2Segment& segment ) { return apart( segment.point1, segment.point2 ); }
 bool ok( const b2ChainSegment& chainSegment ) { return apart( chainSegment.segment.point1, chainSegment.segment.point2 ); }
@@ -2367,12 +2337,19 @@ template <typename Geometry, b2ShapeId ( *Create )( b2BodyId, const b2ShapeDef*,
 	}
 };
 
+// A segment that a chain owns keeps its geometry: Box2D asserts on a change to it.
 template <typename Geometry, void ( *Set )( b2ShapeId, const Geometry* )> struct SetShape
 {
 	static void call( b2ShapeId shapeId, Geometry geometry )
 	{
-		if ( ok( shapeId ) && ok( geometry ) )
-			Set( shapeId, &geometry );
+		if ( !ok( shapeId ) || !ok( geometry ) )
+			return;
+		if ( b2Shape_GetType( shapeId ) == b2_chainSegmentShape && b2Chain_IsValid( b2Shape_GetParentChain( shapeId ) ) )
+		{
+			fail( e_argument );
+			return;
+		}
+		Set( shapeId, &geometry );
 	}
 };
 
@@ -2470,11 +2447,6 @@ b2Polygon makeSquare( float halfWidth )
 b2Polygon makeBox( float halfWidth, float halfHeight )
 {
 	return isLength( halfWidth ) && isLength( halfHeight ) ? b2MakeBox( halfWidth, halfHeight ) : b2Polygon{};
-}
-
-bool isRadius( float radius )
-{
-	return ( b2IsValidFloat( radius ) && radius >= 0.0f ) || fail( e_argument );
 }
 
 b2Polygon makeRoundedBox( float halfWidth, float halfHeight, float radius )
@@ -3026,7 +2998,13 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2IsValidWorldTransform(t)", &b2IsValidWorldTransform );
 	function( "b2Atan2(y, x)", &b2Atan2 );
 	function( "b2ComputeCosSin(radians)", &b2ComputeCosSin );
-	function( "b2ComputeRotationBetweenUnitVectors(v1, v2)", &b2ComputeRotationBetweenUnitVectors );
+	function( "b2ComputeRotationBetweenUnitVectors(v1, v2)", +[]( b2Vec2 v1, b2Vec2 v2 ) {
+		// Box2D asserts on a vector that is not a unit one.
+		const auto unit = []( b2Vec2 v ) { return b2IsValidVec2( v ) && b2AbsFloat( 1.0f - b2Length( v ) ) < 100.0f * FLT_EPSILON; };
+		if ( !( ( unit( v1 ) && unit( v2 ) ) || fail( e_argument ) ) )
+			return b2Rot_identity;
+		return b2ComputeRotationBetweenUnitVectors( v1, v2 );
+	} );
 	function( "b2GetLengthUnitsPerMeter()", &b2GetLengthUnitsPerMeter );
 	function( "b2DefaultFilter()", &b2DefaultFilter );
 	function( "b2DefaultQueryFilter()", &b2DefaultQueryFilter );
@@ -3162,7 +3140,7 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2DistanceJoint_GetRestLength(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetRestLength ) );
 	function( "b2DistanceJoint_EnableSpring(jointId, enableSpring)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_EnableSpring ) );
 	function( "b2DistanceJoint_IsSpringEnabled(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_IsSpringEnabled ) );
-	function( "b2DistanceJoint_SetSpringForceRange(jointId, lowerForce, upperForce)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetSpringForceRange ) );
+	function( "b2DistanceJoint_SetSpringForceRange(jointId, lowerForce, upperForce)", JOINT_RANGE( b2_distanceJoint, b2DistanceJoint_SetSpringForceRange ) );
 	function( "b2DistanceJoint_SetSpringHertz(jointId, hertz)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetSpringHertz ) );
 	function( "b2DistanceJoint_SetSpringDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_SetSpringDampingRatio ) );
 	function( "b2DistanceJoint_GetSpringHertz(jointId)", CHECKED_JOINT( b2_distanceJoint, b2DistanceJoint_GetSpringHertz ) );
@@ -3234,7 +3212,7 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2PrismaticJoint_IsLimitEnabled(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_IsLimitEnabled ) );
 	function( "b2PrismaticJoint_GetLowerLimit(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetLowerLimit ) );
 	function( "b2PrismaticJoint_GetUpperLimit(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_GetUpperLimit ) );
-	function( "b2PrismaticJoint_SetLimits(jointId, lower, upper)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_SetLimits ) );
+	function( "b2PrismaticJoint_SetLimits(jointId, lower, upper)", JOINT_RANGE( b2_prismaticJoint, b2PrismaticJoint_SetLimits ) );
 	function( "b2PrismaticJoint_EnableMotor(jointId, enableMotor)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_EnableMotor ) );
 	function( "b2PrismaticJoint_IsMotorEnabled(jointId)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_IsMotorEnabled ) );
 	function( "b2PrismaticJoint_SetTargetMotorSpeed(jointId, motorSpeed)", CHECKED_JOINT( b2_prismaticJoint, b2PrismaticJoint_SetTargetMotorSpeed ) );
@@ -3258,7 +3236,7 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2RevoluteJoint_IsLimitEnabled(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_IsLimitEnabled ) );
 	function( "b2RevoluteJoint_GetLowerLimit(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetLowerLimit ) );
 	function( "b2RevoluteJoint_GetUpperLimit(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetUpperLimit ) );
-	function( "b2RevoluteJoint_SetLimits(jointId, lower, upper)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_SetLimits ) );
+	function( "b2RevoluteJoint_SetLimits(jointId, lower, upper)", JOINT_RANGE( b2_revoluteJoint, b2RevoluteJoint_SetLimits ) );
 	function( "b2RevoluteJoint_EnableMotor(jointId, enableMotor)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_EnableMotor ) );
 	function( "b2RevoluteJoint_IsMotorEnabled(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_IsMotorEnabled ) );
 	function( "b2RevoluteJoint_SetTargetMotorSpeed(jointId, motorSpeed)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_SetTargetMotorSpeed ) );
@@ -3270,13 +3248,13 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2RevoluteJoint_GetCurrentMotorTorque(jointId)", CHECKED_JOINT( b2_revoluteJoint, b2RevoluteJoint_GetCurrentMotorTorque ) );
 
 	// WeldJoint
-	function( "b2WeldJoint_SetLinearHertz(jointId, hertz)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_SetLinearHertz ) );
+	function( "b2WeldJoint_SetLinearHertz(jointId, hertz)", JOINT_RATE( b2_weldJoint, b2WeldJoint_SetLinearHertz ) );
 	function( "b2WeldJoint_GetLinearHertz(jointId)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_GetLinearHertz ) );
-	function( "b2WeldJoint_SetLinearDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_SetLinearDampingRatio ) );
+	function( "b2WeldJoint_SetLinearDampingRatio(jointId, dampingRatio)", JOINT_RATE( b2_weldJoint, b2WeldJoint_SetLinearDampingRatio ) );
 	function( "b2WeldJoint_GetLinearDampingRatio(jointId)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_GetLinearDampingRatio ) );
-	function( "b2WeldJoint_SetAngularHertz(jointId, hertz)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_SetAngularHertz ) );
+	function( "b2WeldJoint_SetAngularHertz(jointId, hertz)", JOINT_RATE( b2_weldJoint, b2WeldJoint_SetAngularHertz ) );
 	function( "b2WeldJoint_GetAngularHertz(jointId)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_GetAngularHertz ) );
-	function( "b2WeldJoint_SetAngularDampingRatio(jointId, dampingRatio)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_SetAngularDampingRatio ) );
+	function( "b2WeldJoint_SetAngularDampingRatio(jointId, dampingRatio)", JOINT_RATE( b2_weldJoint, b2WeldJoint_SetAngularDampingRatio ) );
 	function( "b2WeldJoint_GetAngularDampingRatio(jointId)", CHECKED_JOINT( b2_weldJoint, b2WeldJoint_GetAngularDampingRatio ) );
 
 	// WheelJoint
@@ -3290,7 +3268,7 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2WheelJoint_IsLimitEnabled(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_IsLimitEnabled ) );
 	function( "b2WheelJoint_GetLowerLimit(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetLowerLimit ) );
 	function( "b2WheelJoint_GetUpperLimit(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_GetUpperLimit ) );
-	function( "b2WheelJoint_SetLimits(jointId, lower, upper)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_SetLimits ) );
+	function( "b2WheelJoint_SetLimits(jointId, lower, upper)", JOINT_RANGE( b2_wheelJoint, b2WheelJoint_SetLimits ) );
 	function( "b2WheelJoint_EnableMotor(jointId, enableMotor)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_EnableMotor ) );
 	function( "b2WheelJoint_IsMotorEnabled(jointId)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_IsMotorEnabled ) );
 	function( "b2WheelJoint_SetTargetMotorSpeed(jointId, motorSpeed)", CHECKED_JOINT( b2_wheelJoint, b2WheelJoint_SetTargetMotorSpeed ) );
@@ -3406,13 +3384,13 @@ EMSCRIPTEN_BINDINGS( box2d )
 	} );
 	function( "b2MakeOffsetPolygon(hull, position, rotation)",
 			  +[]( b2Hull hull, b2Vec2 position, b2Rot rotation ) {
-				  if ( !isHull( hull ) )
+				  if ( !isHull( hull ) || !ok( b2Transform{ position, rotation } ) )
 					  return b2Polygon{};
 				  return b2MakeOffsetPolygon( &hull, position, rotation );
 			  } );
 	function( "b2MakeOffsetRoundedPolygon(hull, position, rotation, radius)",
 			  +[]( b2Hull hull, b2Vec2 position, b2Rot rotation, float radius ) {
-				  if ( !isHull( hull ) || !( ( b2IsValidFloat( radius ) && radius >= 0.0f ) || fail( e_argument ) ) )
+				  if ( !isHull( hull ) || !isRadius( radius ) || !ok( b2Transform{ position, rotation } ) )
 					  return b2Polygon{};
 				  return b2MakeOffsetRoundedPolygon( &hull, position, rotation, radius );
 			  } );
@@ -3425,7 +3403,8 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "b2ComputeCircleMass(shape, density)", +[]( b2Circle shape, float density ) { return b2ComputeCircleMass( &shape, density ); } );
 	function( "b2ComputeCapsuleMass(shape, density)", +[]( b2Capsule shape, float density ) { return b2ComputeCapsuleMass( &shape, density ); } );
 	function( "b2ComputePolygonMass(shape, density)", +[]( b2Polygon shape, float density ) {
-				  if ( !isPolygon( shape ) )
+				  // Box2D asserts on the inertia a negative density gives.
+				  if ( !isPolygon( shape ) || !isRadius( density ) )
 					  return decltype( b2ComputePolygonMass( &shape, density ) ){};
 				  return b2ComputePolygonMass( &shape, density );
 			  } );
@@ -3464,12 +3443,12 @@ EMSCRIPTEN_BINDINGS( box2d )
 				  return b2CastRayPolygon( &shape, &input );
 			  } );
 	function( "b2CastShapeCircle(shape, input)", +[]( b2Circle shape, b2ShapeCastInput input ) {
-				  if ( !isProxy( input.proxy ) )
+				  if ( !isProxy( input.proxy ) || !ok( shape ) )
 					  return b2CastOutput{};
 				  return b2CastShapeCircle( &shape, &input );
 			  } );
 	function( "b2CastShapeCapsule(shape, input)", +[]( b2Capsule shape, b2ShapeCastInput input ) {
-				  if ( !isProxy( input.proxy ) )
+				  if ( !isProxy( input.proxy ) || !ok( shape ) )
 					  return b2CastOutput{};
 				  return b2CastShapeCapsule( &shape, &input );
 			  } );

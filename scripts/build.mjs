@@ -78,7 +78,51 @@ function validateESModule( file )
 				throw new Error( `${file}: ${leftover} still present after the strip: did emscripten's output change?` );
 	}
 	if ( !debug && !src.startsWith( 'async function Box2D(' ) ) throw new Error( `${file}: expected an \`async function Box2D\` factory: did emscripten's output change?` );
+	if ( !debug ) src = closeEmbindLeaks( file, src );
 	writeFileSync( path, BANNER + src );
+}
+
+// embind converts a call's arguments to memory of the module one after the other, and frees it
+// after the call. When a conversion throws (a missing field, a number that is no whole number
+// for a 64-bit one), what was converted before it is never freed: a caller that catches such
+// errors would fill the instance's memory. Each of embind's conversions is rewritten to free
+// what it holds when it throws. The patterns match the release build's optimized output.
+const EMBIND_LEAKS = [
+	// A function's arguments: those converted before the one that throws.
+	[
+		'for(var i=0;i<argCount;++i){var argName=`toArg${i}Wire`;invokerFnBody+=`var arg${i}Wired = ${argName}(${dtorStack}, arg${i});\\n`;args1.push(argName)}',
+		'invokerFnBody+="try {\\n";for(var i=0;i<argCount;++i){var argName=`toArg${i}Wire`;invokerFnBody+=`var arg${i}Wired = ${argName}(${dtorStack}, arg${i});\\n`;args1.push(argName)}'
+		+ 'invokerFnBody+="} catch (e) {\\n";if(needsDestructorStack){invokerFnBody+="runDestructors(destructors);\\n"}else{for(var i=0;i<argCount;++i){if(argTypes[i+2].destructorFunction!==null){invokerFnBody+=`if (arg${i}Wired !== undefined) arg${i}Wired_dtor(arg${i}Wired);\\n`}}}invokerFnBody+="throw e;\\n}\\n";',
+		1,
+	],
+	// A value object or array: itself, when one of its fields throws.
+	[
+		'var ptr=rawConstructor();for(fieldName in fields){fields[fieldName].write(ptr,o[fieldName])}',
+		'var ptr=rawConstructor();try{for(fieldName in fields){fields[fieldName].write(ptr,o[fieldName])}}catch(e){rawDestructor(ptr);throw e}',
+		1,
+	],
+	[
+		'var ptr=rawConstructor();for(var i=0;i<elementsLength;++i){elements[i].write(ptr,o[i])}',
+		'var ptr=rawConstructor();try{for(var i=0;i<elementsLength;++i){elements[i].write(ptr,o[i])}}catch(e){rawDestructor(ptr);throw e}',
+		1,
+	],
+	// A field: its converted value, when storing it throws.
+	[
+		'setter(setterContext,ptr,setterArgumentType.toWireType(destructors,o));runDestructors(destructors)',
+		'try{setter(setterContext,ptr,setterArgumentType.toWireType(destructors,o))}finally{runDestructors(destructors)}',
+		2,
+	],
+];
+
+function closeEmbindLeaks( file, src )
+{
+	for ( const [ from, to, count ] of EMBIND_LEAKS )
+	{
+		if ( src.split( from ).length - 1 !== count )
+			throw new Error( `${file}: expected ${count} of \`${from.slice( 0, 60 )}\`: did emscripten's embind output change?` );
+		src = src.replaceAll( from, to );
+	}
+	return src;
 }
 
 // What --emit-tsd can only call `any`: embind val parameters, fields and returns.
@@ -150,32 +194,6 @@ export type nilo_CustomFilterFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId) =>
  * enablePreSolveEvents. point is the first contact point in world space, midway between the two
  * surfaces; normal points from A to B; separation is that point's, negative when they overlap. */
 export type nilo_PreSolveFcn = (shapeIdA: b2ShapeId, shapeIdB: b2ShapeId, point: b2Vec2, normal: b2Vec2, separation: number) => boolean;`;
-
-// A callback Box2D calls during a step may call only functions that leave the world's lock
-// alone. src/facade.js allows those IN_CALLBACK matches, less LOCKED: that set must be exactly
-// the matching Box2D functions whose source reads the lock.
-function checkCallbackGetters( tsd )
-{
-	const facade = readFileSync( join( root, 'src/facade.js' ), 'utf8' );
-	const pattern = /const IN_CALLBACK = \/(.+)\/;/.exec( facade );
-	const listed = /const LOCKED = new Set\( \[([^\]]*)\] \);/.exec( facade );
-	if ( !pattern || !listed ) throw new Error( 'src/facade.js: IN_CALLBACK or LOCKED not found' );
-	const allowed = new RegExp( pattern[ 1 ] );
-	const locked = new Set( listed[ 1 ].split( ',' ).map( ( name ) => name.trim().replaceAll( "'", '' ) ).filter( Boolean ) );
-	const dir = join( root, 'vendor/box2d/src' );
-	const bodies = new Map();
-	for ( const file of readdirSync( dir ).filter( ( name ) => name.endsWith( '.c' ) ) )
-	{
-		const text = readFileSync( join( dir, file ), 'utf8' );
-		for ( const match of text.matchAll( /^[A-Za-z_][\w\s*]*?\b(b2\w+)\s*\([^;{]*\)\s*\{/gm ) )
-			bodies.set( match[ 1 ], text.slice( match.index, text.indexOf( '\n}\n', match.index ) ) );
-	}
-	const found = new Set();
-	for ( const [ , name ] of tsd.matchAll( /^\s+(b2\w+)\(/gm ) )
-		if ( allowed.test( name ) && /locked|b2GetWorldLocked/.test( bodies.get( name ) ?? '' ) ) found.add( name );
-	const differ = [ ...found ].filter( ( name ) => !locked.has( name ) ).concat( [ ...locked ].filter( ( name ) => !found.has( name ) ) );
-	if ( differ.length ) throw new Error( `src/facade.js: LOCKED must be the getters that read the world's lock; it differs in ${differ.join( ', ' )}` );
-}
 
 // Box2D's pair test is replaced in the files cmake/CMakeLists.txt names (cmake/pair_filter.h):
 // a use anywhere else would keep Box2D's own.
@@ -254,7 +272,6 @@ function retypeTsd( file )
 	tsd = tsd.replace( raw, 'interface WasmModule {\n}' );
 	const alias = 'export type Box2DModule = WasmModule & EmbindModule;';
 	if ( !tsd.includes( alias ) ) throw new Error( 'tsd: Box2DModule alias not found: did --emit-tsd output change?' );
-	checkCallbackGetters( tsd );
 	tsd = tsd.replace( alias, `${CALLBACK_TYPES}\n${HOST_TYPES}\nexport type Box2DModule = WasmModule & EmbindModule & { readonly host: Box2DHost };` );
 	const factory = 'export default function Box2DFactory (options?: unknown): Promise<Box2DModule>;';
 	if ( !tsd.includes( factory ) ) throw new Error( 'tsd: Box2DFactory declaration not found: did --emit-tsd output change?' );

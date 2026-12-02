@@ -64,8 +64,10 @@ const packed = ( ...ids ) => new Int32Array( ids.flatMap( ( id ) => [ id.index1,
 await test( 'errors a caller catches leak nothing: 20,000 of each, then right answers', async () =>
 {
 	const b2 = await quiet();
-	const { body } = scene( b2 );
+	const { body, shape } = scene( b2 );
 	const ids = packed( body );
+	const shapeDef = b2.b2DefaultShapeDef();
+	const memory = b2.host.memoryBytes();
 	for ( let i = 0; i < 20000; i++ )
 	{
 		// Each kind of error: a short array, a stale id, an argument embind refuses, a refused input.
@@ -73,7 +75,15 @@ await test( 'errors a caller catches leak nothing: 20,000 of each, then right an
 		assert.throws( () => b2.b2Body_GetPosition( NULL_ID ), /body id is not valid/ );
 		assert.throws( () => b2.b2Body_SetTransform( body, 'here', UNIT ), TypeError );
 		assert.throws( () => b2.b2Body_SetLinearVelocity( body, [ NaN, 0 ] ), /argument/ );
+		// embind had converted the arguments before the one it refuses, and the value object
+		// around the field it refuses: it frees them.
+		assert.throws( () => b2.b2Shape_SetFilter( shape, { categoryBits: 1.5, maskBits: 1n, groupIndex: 0 } ), RangeError );
+		assert.throws( () => b2.b2CreateCircleShape( body, { ...shapeDef, filter: { categoryBits: 1n, maskBits: 'all', groupIndex: 0 } }, { center: [ 0, 0 ], radius: 1 } ) );
+		assert.throws( () => b2.b2CreateCircleShape( body, shapeDef, { center: [ 0 ], radius: 1 } ), TypeError );
+		assert.throws( () => b2.b2Body_SetTransform( body, [ 0, 0 ], undefined ), TypeError );
 	}
+	// 160,000 errors, and not one more page of memory.
+	assert.equal( b2.host.memoryBytes(), memory );
 	const out = new Float32Array( 4 );
 	assert.equal( b2.nilo_Body_GetTransforms( out, ids ), 1 );
 	assert.deepEqual( [ ...out ], [ 3, 4, 1, 0 ] );
@@ -189,7 +199,8 @@ await test( 'inputs Box2D would assert on are refused, with nothing printed', as
 		[ () => b2.b2Shape_SetDensity( shape, -1, true ), /Box2D refused it/ ],
 		[ () => b2.b2Body_SetTransform( body, [ 0, 0 ], [ 5, 5 ] ), /Box2D refused it/ ],
 		[ () => b2.b2Body_ApplyForce( body, [ NaN, 0 ], [ 0, 0 ], true ), /argument/ ],
-		[ () => b2.b2CreateCircleShape( body, b2.b2DefaultShapeDef(), { center: [ 0, 0 ], radius: -1 } ), /Box2D refused it/ ],
+		[ () => b2.b2CreateCircleShape( body, b2.b2DefaultShapeDef(), { center: [ 0, 0 ], radius: -1 } ), /argument/ ],
+		[ () => b2.b2Shape_SetFriction( shape, -1 ), /Box2D refused it/ ],
 		[ () => b2.b2CreateSegmentShape( body, b2.b2DefaultShapeDef(), { point1: [ 1, 1 ], point2: [ 1, 1 ] } ), /argument/ ],
 		[ () => b2.b2MakeBox( 0, 1 ), /argument/ ],
 		[ () => b2.b2MakeBox( 1, NaN ), /argument/ ],
@@ -252,6 +263,107 @@ await test( 'inputs Box2D would assert on are refused, with nothing printed', as
 	b2.b2World_Step( world, 1 / 60, 4 );
 	assert.equal( b2.host.retired, null );
 	assert.deepEqual( printed, [] );
+} );
+
+await test( 'a number that is no whole number for a 64-bit argument is an error, not the end of the instance', async () =>
+{
+	const b2 = await quiet();
+	const { body, shape } = scene( b2 );
+	const filter = b2.b2Shape_GetFilter( shape );
+	for ( const wrong of [ 1.5, NaN, Infinity, -0.5 ] )
+	{
+		assert.throws( () => b2.b2Shape_SetFilter( shape, { ...filter, categoryBits: wrong } ), RangeError, String( wrong ) );
+		assert.throws( () => b2.b2Shape_SetFilter( shape, { ...filter, maskBits: wrong } ), RangeError, String( wrong ) );
+		assert.throws( () => b2.b2Shape_SetUserMaterial( shape, wrong ), RangeError, String( wrong ) );
+		assert.throws( () => b2.b2CreateCircleShape( body, { ...b2.b2DefaultShapeDef(), filter: { ...filter, categoryBits: wrong } }, { center: [ 0, 0 ], radius: 0.5 } ), RangeError );
+	}
+	assert.throws( () => b2.b2Shape_SetFilter( shape, { ...filter, categoryBits: 'x' } ) );
+	assert.equal( b2.host.retired, null );
+	assert.deepEqual( b2.b2Shape_GetFilter( shape ), filter );
+	assert.equal( b2.host.counts().shapes, 1 );
+	// A whole number is as good as a bigint.
+	b2.b2Shape_SetFilter( shape, { ...filter, categoryBits: 2 } );
+	assert.equal( b2.b2Shape_GetFilter( shape ).categoryBits, 2n );
+	assert.equal( printed.length, 0 );
+} );
+
+await test( 'joint setters refuse limits out of order and negative rates', async () =>
+{
+	const b2 = await quiet();
+	const { world, def } = scene( b2 );
+	const joint = ( kind ) =>
+	{
+		const jointDef = b2[ `b2Default${kind}JointDef` ]();
+		jointDef.base.bodyIdA = b2.b2CreateBody( world, def );
+		jointDef.base.bodyIdB = b2.b2CreateBody( world, def );
+		return b2[ `b2Create${kind}Joint` ]( world, jointDef );
+	};
+	const revolute = joint( 'Revolute' );
+	const prismatic = joint( 'Prismatic' );
+	const wheel = joint( 'Wheel' );
+	const distance = joint( 'Distance' );
+	const weld = joint( 'Weld' );
+	b2.b2RevoluteJoint_SetLimits( revolute, -0.5, 0.25 );
+	b2.b2WeldJoint_SetLinearHertz( weld, 3 );
+	refuses( () => b2.b2RevoluteJoint_SetLimits( revolute, 1, 0 ), /argument/ );
+	refuses( () => b2.b2PrismaticJoint_SetLimits( prismatic, 1, 0 ), /argument/ );
+	refuses( () => b2.b2WheelJoint_SetLimits( wheel, 1, 0 ), /argument/ );
+	refuses( () => b2.b2RevoluteJoint_SetLimits( revolute, NaN, 0 ), /argument/ );
+	refuses( () => b2.b2DistanceJoint_SetSpringForceRange( distance, 5, 1 ), /argument/ );
+	for ( const setter of [ 'SetLinearHertz', 'SetLinearDampingRatio', 'SetAngularHertz', 'SetAngularDampingRatio' ] )
+	{
+		refuses( () => b2[ `b2WeldJoint_${setter}` ]( weld, -1 ), /argument/ );
+		refuses( () => b2[ `b2WeldJoint_${setter}` ]( weld, NaN ), /argument/ );
+		refuses( () => b2[ `b2WeldJoint_${setter}` ]( revolute, 1 ), /joint is of another type/ );
+	}
+	// Refused calls changed nothing.
+	assert.ok( Math.abs( b2.b2RevoluteJoint_GetLowerLimit( revolute ) + 0.5 ) < 1e-6 );
+	assert.ok( Math.abs( b2.b2RevoluteJoint_GetUpperLimit( revolute ) - 0.25 ) < 1e-6 );
+	assert.equal( b2.b2WeldJoint_GetLinearHertz( weld ), 3 );
+	b2.b2World_Step( world, 1 / 60, 4 );
+	assert.equal( b2.host.retired, null );
+	assert.equal( printed.length, 0 );
+} );
+
+await test( 'geometry Box2D would assert on is refused', async () =>
+{
+	const b2 = await quiet();
+	const { world, def, body, shape } = scene( b2 );
+	const box = b2.b2MakeBox( 0.5, 0.5 );
+	const shapeDef = b2.b2DefaultShapeDef();
+	// Normals, a centroid and an outline that are not the polygon's.
+	refuses( () => b2.b2CreatePolygonShape( body, shapeDef, { ...box, normals: [ [ 0, 1 ], [ 1, 0 ], [ 0, 1 ], [ -1, 0 ] ] } ), /argument/ );
+	refuses( () => b2.b2CreatePolygonShape( body, shapeDef, { ...box, centroid: [ 9, 9 ] } ), /argument/ );
+	refuses( () => b2.b2CreatePolygonShape( body, shapeDef, { ...box, vertices: [ [ 1e6, -0.5 ], [ 0.5, -0.5 ], [ 0.5, 0.5 ], [ -0.5, 0.5 ] ] } ), /argument/ );
+	refuses( () => b2.b2CreatePolygonShape( body, shapeDef, { ...box, vertices: [ ...box.vertices ].reverse() } ), /argument/ );
+	refuses( () => b2.b2Shape_SetPolygon( shape, { ...box, radius: -1 } ), /argument/ );
+	refuses( () => b2.b2ComputePolygonMass( box, -1 ), /argument/ );
+	// What Box2D makes passes: boxes, rounded and offset ones, hull polygons, a capsule's two points.
+	for ( const polygon of [ box, b2.b2MakeOffsetRoundedBox( 1, 2, [ 3, 4 ], [ Math.cos( 0.7 ), Math.sin( 0.7 ) ], 0.25 ),
+		b2.b2MakePolygon( b2.b2ComputeHull( [ [ -1, 0 ], [ 1, -0.3 ], [ 0.4, 1 ], [ 0, 0.2 ] ] ), 0.1 ), b2.b2MakeOffsetBox( 0.01, 30, [ -200, 7 ], [ 0, 1 ] ) ] )
+		assert.ok( b2.b2Shape_IsValid( b2.b2CreatePolygonShape( body, shapeDef, polygon ) ) );
+	// A segment a chain owns keeps its geometry.
+	const chainDef = b2.b2DefaultChainDef();
+	Object.assign( chainDef, { points: [ [ -8, 0 ], [ -3, 0 ], [ 3, 0 ], [ 8, 0 ] ], ghost1: [ -9, 0 ], ghost2: [ 9, 0 ] } );
+	const chain = b2.b2CreateChain( b2.b2CreateBody( world, b2.b2DefaultBodyDef() ), chainDef );
+	const segments = new Int32Array( 9 );
+	assert.equal( b2.nilo_Chain_GetSegments( segments, chain ), 3 );
+	const owned = { index1: segments[ 0 ], world0: segments[ 1 ], generation: segments[ 2 ] };
+	refuses( () => b2.b2Shape_SetChainSegment( owned, { ghost1: [ -2, 0 ], segment: { point1: [ -1, 0 ], point2: [ 1, 0 ] }, ghost2: [ 2, 0 ], chainId: 0 } ), /argument/ );
+	refuses( () => b2.b2Shape_SetSegment( owned, { point1: [ -1, 0 ], point2: [ 1, 0 ] } ), /argument/ );
+	// The rest of what the fuzz found.
+	refuses( () => b2.b2ComputeRotationBetweenUnitVectors( [ 1, 1 ], [ 0, 1 ] ), /argument/ );
+	assert.deepEqual( b2.b2ComputeRotationBetweenUnitVectors( [ 1, 0 ], [ 0, 1 ] ).map( Math.round ), [ 0, 1 ] );
+	refuses( () => b2.b2World_CastMover( world, { center1: [ 0, 0 ], center2: [ 0, 1 ], radius: 0 }, [ 1, 0 ], b2.b2DefaultQueryFilter() ), /argument/ );
+	refuses( () => b2.b2MakeOffsetPolygon( b2.b2ComputeHull( box.vertices ), [ 1, 1 ], [ 0, 0 ] ), /argument/ );
+	const cast = { proxy: b2.b2MakeProxy( box.vertices, 0 ), translation: [ 1, 0 ], maxFraction: 1, canEncroach: false };
+	refuses( () => b2.b2CastShapeCircle( { center: [ 3, 0 ], radius: -1 }, cast ), /argument/ );
+	refuses( () => b2.b2CastShapeCapsule( { center1: [ 3, 0 ], center2: [ 3, 1 ], radius: -1 }, cast ), /argument/ );
+	b2.b2World_Step( world, 1 / 60, 4 );
+	assert.equal( b2.host.retired, null );
+	assert.equal( b2.host.counts().bodies, 2 );
+	void def;
+	assert.equal( printed.length, 0 );
 } );
 
 await test( 'dynamic trees are ids: null, destroyed and foreign proxies are refused', async () =>
@@ -379,6 +491,39 @@ await test( 'the default limits hold an instance far below its memory', async ()
 	assert.equal( b2.host.retired, null );
 } );
 
+await test( 'capacities a caller asks for reserve no memory the limits do not count', async () =>
+{
+	const megabytes = ( b2 ) => b2.host.memoryBytes() / 2 ** 20;
+	// A world's capacities: the reviewer's four, each of which took 600 MiB or all there is.
+	for ( const capacity of [ { contactCount: 2000000 }, { arenaByteCount: 512 * 2 ** 20 }, { arenaByteCount: 2 ** 31 - 1 }, { dynamicBodyCount: 10000000 },
+		{ staticBodyCount: -5 }, { contactCount: -1 }, { staticShapeCount: 1e9, dynamicShapeCount: 1e9 } ] )
+	{
+		const b2 = await quiet();
+		const def = b2.b2DefaultWorldDef();
+		const world = b2.b2CreateWorld( { ...def, capacity: { ...def.capacity, ...capacity } } );
+		assert.ok( b2.b2World_IsValid( world ) );
+		assert.equal( b2.host.retired, null );
+		assert.ok( megabytes( b2 ) < 8, `${JSON.stringify( capacity )}: ${megabytes( b2 )} MiB` );
+	}
+	// As many trees as the limit, each asked to hold all the proxies there may be.
+	const b2 = await quiet();
+	const limits = b2.host.limits();
+	const trees = [];
+	for ( let i = 0; i < limits.trees; i++ ) trees.push( b2.b2CreateDynamicTree( limits.treeProxies ) );
+	refuses( () => b2.b2CreateDynamicTree( 16 ), /limit on dynamic trees/ );
+	assert.ok( megabytes( b2 ) < 16, `${megabytes( b2 )} MiB` );
+	// A tree still holds more than it was made for.
+	for ( let i = 0; i < 5000; i++ ) b2.b2CreateTreeProxy( trees[ 0 ], { lowerBound: [ i, 0 ], upperBound: [ i + 1, 1 ] }, 1n, BigInt( i ) );
+	assert.equal( b2.b2DynamicTree_GetProxyCount( trees[ 0 ] ), 5000 );
+	// And as many worlds as the limit, all with the largest capacities.
+	const def = b2.b2DefaultWorldDef();
+	for ( let i = 0; i < limits.worlds; i++ )
+		b2.b2CreateWorld( { ...def, capacity: { staticShapeCount: 1e9, dynamicShapeCount: 1e9, staticBodyCount: 1e9, dynamicBodyCount: 1e9, contactCount: 1e9, arenaByteCount: 2 ** 30 } } );
+	console.log( `     ${limits.worlds} worlds and ${limits.trees} trees asked for all they may: ${megabytes( b2 ).toFixed( 0 )} MiB` );
+	assert.ok( megabytes( b2 ) < 64, `${megabytes( b2 )} MiB` );
+	assert.equal( b2.host.retired, null );
+} );
+
 await test( 'memory exhaustion retires the instance; a new one works', async () =>
 {
 	const b2 = await quiet();
@@ -423,9 +568,10 @@ await test( 'a failed Box2D assertion retires the instance with its text', async
 {
 	const b2 = await quiet();
 	const { world, def, body } = scene( b2 );
-	// Box2D accepts this target, and the velocity that reaches it is not a number any more: the
-	// step's own assertion is what stops it.
-	b2.b2Body_SetTargetTransform( body, { p: [ 3.4e38, 3.4e38 ], q: UNIT }, 1e-30, true );
+	// Box2D accepts this impulse, and the spin it gives is not a number any more: the step's
+	// own assertion is what stops it. (The gap the README names: numbers near the end of single
+	// precision.)
+	b2.b2Body_ApplyAngularImpulse( body, 3.4e38, true );
 	assert.throws( () => b2.b2World_Step( world, 1 / 60, 4 ), /a Box2D assertion failed: .*\(\w+\.c:\d+\)\. This instance can no longer be used/ );
 	assert.match( b2.host.retired, /b2World_Step stopped it/ );
 	refuses( () => b2.b2World_Step( world, 1 / 60, 4 ), /can no longer be used/ );

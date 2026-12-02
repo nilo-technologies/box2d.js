@@ -16,3 +16,6 @@ set_source_files_properties(
   ../vendor/box2d/src/broad_phase.c ../vendor/box2d/src/sensor.c ../vendor/box2d/src/solver.c
   TARGET_DIRECTORY box2d
   PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/pair_filter.h")
+# nilo_World_ApplyBuoyancy and nilo_Body_ApplyBuoyancy read the world's own arrays: see buoyancy.c.
+target_sources(box2d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/buoyancy.c)
+target_include_directories(box2d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/box2d/src)
