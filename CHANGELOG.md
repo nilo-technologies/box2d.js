@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- A world id is valid only for a world the instance created and has not destroyed. Before the first `b2CreateWorld`, Box2D takes `{ index1: 1, generation: 0 }` for a live world (its slots start zeroed): 0.1.1 passed that id on, and a step with it stopped the instance.
+
 ## 0.1.1
 
 Changes what a wrong call does; right calls step to the same bits.

@@ -84,6 +84,14 @@ await test( 'errors a caller catches leak nothing: 20,000 of each, then right an
 await test( 'null, stale and reused ids are refused and act on nothing', async () =>
 {
 	const b2 = await quiet();
+	// Before any world exists, Box2D itself takes world 1 of generation 0 for a live one.
+	const never = { index1: 1, generation: 0 };
+	assert.equal( b2.b2World_IsValid( never ), false );
+	refuses( () => b2.b2World_SetGravity( never, [ 0, 123 ] ), /world id is not valid/ );
+	refuses( () => b2.b2World_Step( never, 1 / 60, 4 ), /world id is not valid/ );
+	refuses( () => b2.b2CreateBody( never, b2.b2DefaultBodyDef() ), /world id is not valid/ );
+	assert.equal( b2.b2Body_IsValid( { index1: 1, world0: 0, generation: 1 } ), false );
+	assert.equal( b2.host.retired, null );
 	const { world, def, body, shape } = scene( b2 );
 	for ( const [ call, pattern ] of [
 		[ () => b2.b2Body_SetTransform( NULL_ID, [ 0, 0 ], UNIT ), /body id is not valid/ ],

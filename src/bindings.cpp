@@ -314,7 +314,16 @@ bool room( int kind, int64_t add )
 // Every id a call takes is checked against Box2D's generation counters first: a null, stale or
 // made-up id is an error, never a trap, a hang or another object's data.
 
-bool ok( b2WorldId id ) { return b2World_IsValid( id ) || fail( e_world ); }
+// Box2D's world slots start zeroed, and a zeroed slot reads as a live world 0 of generation 0.
+// So a world id is valid only for a world this instance created and has not destroyed.
+__attribute__( ( noinline ) ) bool isWorld( b2WorldId id )
+{
+	for ( b2WorldId world : g_worlds )
+		if ( world.index1 == id.index1 && world.generation == id.generation )
+			return b2World_IsValid( id );
+	return false;
+}
+bool ok( b2WorldId id ) { return isWorld( id ) || fail( e_world ); }
 bool ok( b2BodyId id ) { return b2Body_IsValid( id ) || fail( e_body ); }
 bool ok( b2ShapeId id ) { return b2Shape_IsValid( id ) || fail( e_shape ); }
 bool ok( b2JointId id ) { return b2Joint_IsValid( id ) || fail( e_joint ); }
@@ -1988,7 +1997,7 @@ void bodyDefSetType( b2BodyDef& d, int type ) { d.type = (b2BodyType)type; }
 
 // ---- validity, without an error ---------------------------------------------------------------
 
-bool worldIsValid( b2WorldId id ) { return b2World_IsValid( id ); }
+bool worldIsValid( b2WorldId id ) { return isWorld( id ); }
 bool bodyIsValid( b2BodyId id ) { return b2Body_IsValid( id ); }
 bool shapeIsValid( b2ShapeId id ) { return b2Shape_IsValid( id ); }
 bool jointIsValid( b2JointId id ) { return b2Joint_IsValid( id ); }
