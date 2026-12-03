@@ -796,6 +796,7 @@ val distanceJointGetSpringForceRange( b2JointId jointId )
 // ---- id lists ---------------------------------------------------------------------------------
 
 std::vector<b2ShapeId> g_shapeIds;
+std::vector<b2BodyId> g_bodyIds;
 std::vector<b2JointId> g_jointIds;
 
 template <typename Id> int writeIds( val& out, const Id* ids, int total )
@@ -1244,6 +1245,163 @@ int bodyCreatePolygonShapes( val outIds, b2BodyId bodyId, b2ShapeDef def, val co
 		if ( g_state.error != e_none )
 			return undoShapes( bodyId, i, d.updateBodyMass );
 	}
+	writeArray( outIds, g_outInts.data(), g_outInts.size() );
+	return (int)n;
+}
+
+// ---- batch shapes, one on each body ----------------------------------------------------------------
+
+// The bodies a batch of shapes, one on each, goes on: 3 ints per shape (index1, world0, generation).
+// Every one must be a live body, as for the one-body batches, or the call is refused before any
+// shape is made. Returns the shape count, or 0 with the error.
+size_t shapeBodies( const val& bodies, size_t perShape, size_t values )
+{
+	readArray( bodies, g_ints );
+	const size_t n = idCount( g_ints );
+	if ( g_state.error != e_none )
+		return 0;
+	if ( values < perShape * n )
+	{
+		failed( e_valuesLength );
+		return 0;
+	}
+	for ( size_t i = 0; i < n; ++i )
+		if ( !ok( idAt<b2BodyId>( g_ints.data() + 3 * i ) ) )
+			return 0;
+	return n;
+}
+
+// After the shapes of a batch on many bodies are made (all with `updateBodyMass` off): each
+// distinct body's mass once, when the definition asks for it.
+void updateShapeBodies( size_t n )
+{
+	g_bodyIds.clear();
+	for ( size_t i = 0; i < n; ++i )
+		g_bodyIds.push_back( idAt<b2BodyId>( g_ints.data() + 3 * i ) );
+	std::sort( g_bodyIds.begin(), g_bodyIds.end(), []( b2BodyId a, b2BodyId b ) {
+		return a.world0 != b.world0 ? a.world0 < b.world0 : a.index1 < b.index1;
+	} );
+	for ( size_t i = 0; i < g_bodyIds.size(); ++i )
+		if ( i == 0 || g_bodyIds[i].index1 != g_bodyIds[i - 1].index1 || g_bodyIds[i].world0 != g_bodyIds[i - 1].world0 )
+			b2Body_UpdateMassFromShapes( g_bodyIds[i] );
+}
+
+// Destroys the `made` shapes of a refused batch on many bodies. They were made with
+// `updateBodyMass` off, so no body's mass changed.
+int undoBodiesShapes( size_t made )
+{
+	for ( size_t i = 0; i < made; ++i )
+	{
+		const b2ShapeId id = idAt<b2ShapeId>( g_outInts.data() + 3 * i );
+		if ( b2Shape_IsValid( id ) )
+			b2DestroyShape( id, false );
+	}
+	return 0;
+}
+
+// One shape on each of `bodies`, made by `make( body, values )` from `stride` floats each, as
+// the one-body batches make them: a shape Box2D gives no id is the null id (0, 0, 0), and a
+// refusal undoes the batch.
+template <typename Make>
+int createBodiesShapes( val& outIds, const val& bodies, const b2ShapeDef& def, const val& values, size_t stride, Make make )
+{
+	readArray( values, g_floats );
+	const size_t n = shapeBodies( bodies, stride, g_floats.size() );
+	if ( n == 0 )
+		return 0;
+	if ( !room( k_shapes, (int64_t)n ) )
+		return 0;
+	if ( lengthOf<int32_t>( outIds ) < 3 * n )
+		return failed( e_outLength );
+	b2ShapeDef d = fixShapeDef( def );
+	const bool updateBodyMass = d.updateBodyMass;
+	d.updateBodyMass = false;
+	g_outInts.resize( 3 * n );
+	for ( size_t i = 0; i < n; ++i )
+	{
+		putId( g_outInts.data() + 3 * i, make( idAt<b2BodyId>( g_ints.data() + 3 * i ), d, g_floats.data() + stride * i ) );
+		if ( g_state.error != e_none )
+			return undoBodiesShapes( i );
+	}
+	if ( updateBodyMass )
+		updateShapeBodies( n );
+	writeArray( outIds, g_outInts.data(), g_outInts.size() );
+	return (int)n;
+}
+
+// bodies: 3 ints per circle; values: 3 per circle (center x, y, radius), in its body's space.
+int bodiesCreateCircleShapes( val outIds, val bodies, b2ShapeDef def, val values )
+{
+	return createBodiesShapes( outIds, bodies, def, values, 3, []( b2BodyId body, const b2ShapeDef& d, const float* v ) {
+		const b2Circle c = { { v[0], v[1] }, v[2] };
+		return b2CreateCircleShape( body, &d, &c );
+	} );
+}
+
+// values: 5 per capsule (center1 x, y, center2 x, y, radius).
+int bodiesCreateCapsuleShapes( val outIds, val bodies, b2ShapeDef def, val values )
+{
+	return createBodiesShapes( outIds, bodies, def, values, 5, []( b2BodyId body, const b2ShapeDef& d, const float* v ) {
+		const b2Capsule c = { { v[0], v[1] }, { v[2], v[3] }, v[4] };
+		return b2CreateCapsuleShape( body, &d, &c );
+	} );
+}
+
+// values: 4 per segment (point1 x, y, point2 x, y).
+int bodiesCreateSegmentShapes( val outIds, val bodies, b2ShapeDef def, val values )
+{
+	return createBodiesShapes( outIds, bodies, def, values, 4, []( b2BodyId body, const b2ShapeDef& d, const float* v ) {
+		const b2Segment s = { { v[0], v[1] }, { v[2], v[3] } };
+		if ( !apart( s.point1, s.point2 ) )
+			return b2_nullShapeId;
+		return b2CreateSegmentShape( body, &d, &s );
+	} );
+}
+
+// counts, vertices and radii as `nilo_Body_CreatePolygonShapes`, one polygon on each body.
+int bodiesCreatePolygonShapes( val outIds, val bodies, b2ShapeDef def, val counts, val vertices, val radii )
+{
+	readArray( counts, g_ints2 );
+	readArray( vertices, g_floats );
+	readArray( radii, g_floats2 );
+	const size_t n = shapeBodies( bodies, 1, g_ints2.size() );
+	if ( n == 0 )
+		return 0;
+	size_t total = 0;
+	for ( size_t i = 0; i < n; ++i )
+		total += (size_t)std::max( g_ints2[i], 0 );
+	if ( g_floats2.size() < n || g_floats.size() < 2 * total )
+		return failed( e_countsLength );
+	if ( !room( k_shapes, (int64_t)n ) )
+		return 0;
+	if ( lengthOf<int32_t>( outIds ) < 3 * n )
+		return failed( e_outLength );
+	b2ShapeDef d = fixShapeDef( def );
+	const bool updateBodyMass = d.updateBodyMass;
+	d.updateBodyMass = false;
+	g_outInts.resize( 3 * n );
+	size_t at = 0;
+	b2Vec2 points[B2_MAX_POLYGON_VERTICES];
+	for ( size_t i = 0; i < n; ++i )
+	{
+		const int count = std::max( g_ints2[i], 0 );
+		const int used = std::min( count, B2_MAX_POLYGON_VERTICES );
+		for ( int k = 0; k < used; ++k )
+			points[k] = b2Vec2{ g_floats[2 * ( at + k )], g_floats[2 * ( at + k ) + 1] };
+		at += (size_t)count;
+		const b2Hull hull = b2ComputeHull( points, used );
+		b2ShapeId id = b2_nullShapeId;
+		if ( hull.count > 0 )
+		{
+			const b2Polygon polygon = b2MakePolygon( &hull, g_floats2[i] );
+			id = b2CreatePolygonShape( idAt<b2BodyId>( g_ints.data() + 3 * i ), &d, &polygon );
+		}
+		putId( g_outInts.data() + 3 * i, id );
+		if ( g_state.error != e_none )
+			return undoBodiesShapes( i );
+	}
+	if ( updateBodyMass )
+		updateShapeBodies( n );
 	writeArray( outIds, g_outInts.data(), g_outInts.size() );
 	return (int)n;
 }
@@ -2487,6 +2645,7 @@ void trimScratch()
 	trim( g_out );
 	trim( g_outInts );
 	trim( g_shapeIds );
+	trim( g_bodyIds );
 	trim( g_jointIds );
 	trim( g_contacts );
 	trim( g_hits );
@@ -3528,6 +3687,10 @@ EMSCRIPTEN_BINDINGS( box2d )
 	function( "nilo_Body_CreateCapsuleShapes(outIds, bodyId, def, values)", BATCH( bodyCreateCapsuleShapes ) );
 	function( "nilo_Body_CreateSegmentShapes(outIds, bodyId, def, values)", BATCH( bodyCreateSegmentShapes ) );
 	function( "nilo_Body_CreatePolygonShapes(outIds, bodyId, def, counts, vertices, radii)", BATCH( bodyCreatePolygonShapes ) );
+	function( "nilo_Bodies_CreateCircleShapes(outIds, bodies, def, values)", BATCH( bodiesCreateCircleShapes ) );
+	function( "nilo_Bodies_CreateCapsuleShapes(outIds, bodies, def, values)", BATCH( bodiesCreateCapsuleShapes ) );
+	function( "nilo_Bodies_CreateSegmentShapes(outIds, bodies, def, values)", BATCH( bodiesCreateSegmentShapes ) );
+	function( "nilo_Bodies_CreatePolygonShapes(outIds, bodies, def, counts, vertices, radii)", BATCH( bodiesCreatePolygonShapes ) );
 
 	// ---- nilo: events ---------------------------------------------------------------------------
 	function( "nilo_World_GetEventCounts(out, worldId)", BATCH( worldGetEventCounts ) );

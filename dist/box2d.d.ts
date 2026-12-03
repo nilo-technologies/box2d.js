@@ -983,6 +983,10 @@ interface EmbindModule {
   nilo_Body_CreateCapsuleShapes(outIds: Int32Array, bodyId: b2BodyId, def: b2ShapeDef, values: Float32Array): number;
   nilo_Body_CreateSegmentShapes(outIds: Int32Array, bodyId: b2BodyId, def: b2ShapeDef, values: Float32Array): number;
   nilo_Body_CreatePolygonShapes(outIds: Int32Array, bodyId: b2BodyId, def: b2ShapeDef, counts: Int32Array, vertices: Float32Array, radii: Float32Array): number;
+  nilo_Bodies_CreateCircleShapes(outIds: Int32Array, bodies: Int32Array, def: b2ShapeDef, values: Float32Array): number;
+  nilo_Bodies_CreateCapsuleShapes(outIds: Int32Array, bodies: Int32Array, def: b2ShapeDef, values: Float32Array): number;
+  nilo_Bodies_CreateSegmentShapes(outIds: Int32Array, bodies: Int32Array, def: b2ShapeDef, values: Float32Array): number;
+  nilo_Bodies_CreatePolygonShapes(outIds: Int32Array, bodies: Int32Array, def: b2ShapeDef, counts: Int32Array, vertices: Float32Array, radii: Float32Array): number;
   nilo_World_GetEventCounts(out: Int32Array, worldId: b2WorldId): number;
   nilo_World_GetContactBeginEvents(out: Int32Array, worldId: b2WorldId): number;
   nilo_World_GetContactEndEvents(out: Int32Array, worldId: b2WorldId): number;

@@ -91,6 +91,9 @@ Each batch call crosses the boundary once and fills or reads typed arrays the ca
 | `nilo_Body_CreateCapsuleShapes(...)` | 5 per capsule: c1x, c1y, c2x, c2y, radius |
 | `nilo_Body_CreateSegmentShapes(...)` | 4 per segment |
 | `nilo_Body_CreatePolygonShapes(outIds, bodyId, def, counts, vertices, radii)` | the hull of each polygon's points; the null id when there is none |
+| `nilo_Bodies_CreateCircleShapes(outIds, bodies, def, values)` | one shape on each of `bodies` (3 ints a shape: a body id), values as `nilo_Body_CreateCircleShapes` |
+| `nilo_Bodies_CreateCapsuleShapes(...)`, `nilo_Bodies_CreateSegmentShapes(...)` | the same, values as the one-body calls |
+| `nilo_Bodies_CreatePolygonShapes(outIds, bodies, def, counts, vertices, radii)` | one polygon on each of `bodies` |
 | `nilo_DestroyBodies(ids)`, `nilo_DestroyShapes(ids, updateBodyMass)`, `nilo_DestroyJoints(ids)` | invalid ids skipped |
 | `nilo_Body_GetShapes` / `GetJoints`, `nilo_Chain_GetSegments`, `nilo_Shape_GetSensorData(out, id)` | id triples |
 | `nilo_Body_GetContactData` / `nilo_Shape_GetContactData(outIds, outValues, id)` | 9 ints (shape A, shape B, contact) and `NILO_CONTACT_STRIDE` (32) floats per contact: normal x, y, rollingImpulse, pointCount, then two points of 14: anchorA x, y, anchorB x, y, point x, y (world space), separation, baseSeparation, normalImpulse, tangentImpulse, totalNormalImpulse, normalVelocity, id, persisted |

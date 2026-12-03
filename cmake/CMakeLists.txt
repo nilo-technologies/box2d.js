@@ -11,6 +11,12 @@ add_subdirectory(../vendor/box2d box2d)
 # Box2D's assertions stay on in the release build: a failed one traps (src/bindings.cpp's
 # onAssert) and the instance is retired, instead of going on with state it cannot trust.
 target_compile_definitions(box2d PRIVATE B2_ENABLE_ASSERT)
+# The checkout's path is in the assertions' file names (__FILE__): written as SOURCE_ROOT, so a build
+# does not depend on where the checkout is. SOURCE_ROOT is the path 0.1.8 was built at, which keeps
+# the module the same bytes as that release's wherever it is built.
+set(SOURCE_ROOT "/tmp/bb/box2d.js" CACHE STRING "The checkout's path as the assertions name it")
+get_filename_component(CHECKOUT "${CMAKE_CURRENT_SOURCE_DIR}/.." REALPATH)
+target_compile_options(box2d PRIVATE "-ffile-prefix-map=${CHECKOUT}=${SOURCE_ROOT}")
 # The pair filter of nilo_World_SetContactFilterModes: see pair_filter.h.
 set_source_files_properties(
   ../vendor/box2d/src/broad_phase.c ../vendor/box2d/src/sensor.c ../vendor/box2d/src/solver.c

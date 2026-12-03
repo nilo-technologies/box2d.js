@@ -1,6 +1,6 @@
 {
   "name": "box2d.js",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "WebAssembly bindings for Box2D v3, Erin Catto's 2D physics engine, shaped like box3d.js",
   "type": "module",
   "exports": {
@@ -21,7 +21,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:debug": "node scripts/build.mjs --debug",
-    "test": "node test/smoke.mjs && node test/refusals.mjs && node test/hooks.mjs && node test/buoyancy.mjs && node test/fuzz.mjs",
+    "test": "node test/smoke.mjs && node test/refusals.mjs && node test/hooks.mjs && node test/buoyancy.mjs && node test/bodies.mjs && node test/fuzz.mjs",
     "test:native": "cmake -S test/native -B build/native -DCMAKE_BUILD_TYPE=Release && cmake --build build/native && node test/native/check.mjs",
     "check:dist": "node scripts/build.mjs && git diff --exit-code -- dist"
   },

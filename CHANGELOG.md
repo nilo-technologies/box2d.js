@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+Additions; nothing a 0.1.8 caller does changes, and the 0.1.8 sources build to the same bytes as that release.
+
+- `nilo_Bodies_CreateCircleShapes`, `nilo_Bodies_CreateCapsuleShapes`, `nilo_Bodies_CreateSegmentShapes` and `nilo_Bodies_CreatePolygonShapes`: one shape on each of many bodies in one call (`bodies`, 3 ints a shape; a body may come more than once). The values, the null id for a segment or polygon Box2D makes nothing of, and the refusals are those of the `nilo_Body_Create*Shapes` calls; a refused batch makes nothing. With `updateBodyMass`, each body's mass is counted once, after its shapes: the same mass, ids and steps as one call per shape (`test/bodies.mjs`).
+- The build writes the checkout's path in Box2D's assertion file names as `/tmp/bb/box2d.js` (`SOURCE_ROOT` in `cmake/CMakeLists.txt`), the path 0.1.8 was built at: a checkout anywhere builds the same module.
+
 ## 0.1.8
 
 No call with ordinary wrong arguments ends the instance, and a callback cannot either. Nothing a caller of 0.1.7 does right changes. (Still open: numbers near the end of single precision, 1e20 and beyond, can overflow inside Box2D and trip an assertion.)
